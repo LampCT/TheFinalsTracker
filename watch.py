@@ -657,6 +657,10 @@ class Run:
         try: self.o.start(); self.down = False; self.log("OCR helper restarted")
         except (OSError, ValueError) as e2: self.log("OCR helper restart failed: " + type(e2).__name__)
 
+    def leftover(self):
+        """the watcher is stopping (game closed, Ctrl+C): the match still open, if any, so what was read is saved"""
+        return None if self.m.saved else self.m.flush()
+
     def after_save(self, m, ok):
         r = m.get("result", "")
         parts = (f"RS {m['rs_delta']:+d}" if m.get("rs_delta") is not None else "",) + tuple(f"{m[k]:,} {n}" for k, n in (("kills", "elims"), ("assists", "assists"), ("deaths", "deaths"), ("damage", "dmg")) if m.get(k) is not None)
@@ -721,8 +725,8 @@ def main():
             if m: record(m)
             if box and (d := r.dot_state()) != dot[0]: dot[0] = d; box.state(d)  # only on a change
             time.sleep(r.wait)
-        m = r.s.flush()  # Ctrl+C or the game closing mid-summary still saves what was read
-        if m and not r.saved: record(m)
+        m = r.leftover()
+        if m: record(m)
         if box and a.stop_with_game: time.sleep(3); box.close()  # let the last message be seen, then end the app
     t = threading.Thread(target=work); t.start()
     try:

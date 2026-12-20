@@ -455,5 +455,10 @@ def test_steam_wrap():
     finally: watch.launch, watch.load_config, watch.subprocess.call, watch.DATA = real
     assert ran == [[g]], ran  # the tracker failed, the game still started
     assert "watcher not started: OSError" in open(os.path.join(d, "wrap.log"), encoding="utf-8").read()
+    # the game closes mid-summary: what was read is still saved, once (real: the stop crashed on a name the refactor had moved)
+    r = watch.Run(FakeScreen(), "LAMP_POST", lambda *a: None, lambda *a: None)
+    assert r.leftover() is None
+    r.m.add({"result": "win", "kills": 7}); assert r.leftover()["kills"] == 7 and r.leftover() is None
+    r.m.add({"kills": 3}); r.m.saved = True; assert r.leftover() is None  # already saved: not again
 
 if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); print("ok2")
