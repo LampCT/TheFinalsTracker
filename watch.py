@@ -149,7 +149,7 @@ def _amount(tok):
 def parse_rank(words):
     """Ranked Cashout, 'Tournament Result' tab (seen in real screens): a RANK SCORE UPDATE block at the bottom with rows
     FINISHING POSITION / TEAMMATE ABANDONS / PERFORMANCE BONUS, each with its RS change in a column at x~.5, and the signed total
-    (+85 RS) beside the new Rank Score (53,550 RS) on the right. The league badge on that screen is not in the game's own layout."""
+    (+85 RS) beside the new Rank Score (53,550 RS, x .73-.75) on the right; the bracket's team scores sit at x .43 and .88. The league badge on that screen is not in the game's own layout."""
     up = next((w["y"] for w in words if "UPDAT" in w["t"].upper() and .3 < w["x"] < .7), None)  # centred header; the status box overlaps RANKBOX bottom-left
     top = up if up is not None else .5
     row = lambda p: next((w for w in words if w["t"].upper().startswith(p) and w["y"] > top), None)
@@ -168,7 +168,7 @@ def parse_rank(words):
     if delta is not None and abs(delta) <= 5000: out["rs_delta"] = delta
     for w in words:
         m = re.search(r"(\d{1,2}),(\d{3})", w["t"])
-        if m and w["x"] >= .58 and w["y"] > top and w["t"][:1] not in "+-\u2212\u2013\u2014": out["rs"] = int(m[1] + m[2]); break
+        if m and .65 < w["x"] < .82 and w["y"] > top and w["t"][:1] not in "+-\u2212\u2013\u2014": out["rs"] = int(m[1] + m[2]); break
     return out
 
 def parse_prog(words, player=None):
@@ -218,6 +218,31 @@ def parse_loading(words):
     mode = line(.34, .40)
     mode = "Ranked Cashout" if "RANKED" in mode.upper() else closest(mode, MODES) if mode else ""
     return {"map": mp, "mode": mode if mode in MODES else ""}
+
+# outside the summaries (screenshots, 20 Dec, read with the real OCR): the menu's bottom-right corner shows CHANGE GAME MODE (read as
+# 'CHAN6f6AMfMODf'; the big PLAY / CANCEL above it is not readable), and while queueing the mode and a timer below it; in a match the HUD
+# timer sits at top centre ('28:20', read '28.20'). Each is a small crop, read in place of the 1740 px header strip while the place is known
+MENUCORNER = (1150, 905, 650, 155)
+HUDTIME = (890, 36, 140, 40)
+PLACE_WAIT = {"menu": 4.0, "queue": 1.0}  # menu: nothing loads before a queue; queue: the loading screen can come any second
+
+def parse_menu(words):
+    """menu corner -> ('queue', mode), ('menu', '') or (None, ''): queueing shows a timer (00:01) and the mode in the bar at y ~.955"""
+    norm = lambda t: re.sub(r"[^A-Z]", "", t.upper().translate(str.maketrans("6015", "GOIS")))
+    if not any(difflib.SequenceMatcher(None, norm(w["t"]), "CHANGEGAMEMODE").ratio() > .7 for w in words): return None, ""
+    bar = [w for w in words if w["y"] > .92]
+    if not any(re.fullmatch(r"\d{1,2}:\d{2}", w["t"]) for w in bar): return "menu", ""
+    return "queue", parse_queue(bar)
+
+def parse_queue(words):
+    """bottom bar while queueing: 'QUICK CASH' 00:01 -> the queued mode, else ''"""
+    text = " ".join(w["t"] for w in sorted(words, key=lambda w: w["x"]) if not re.search(r"\d", w["t"]))
+    mode = "Ranked Cashout" if "RANKED" in text.upper() else closest(text, MODES) if text else ""
+    return mode if mode in MODES else ""
+
+def parse_hud(words):
+    """the match timer at top centre ('28:20'): a match is being played"""
+    return any(re.fullmatch(r"\d{1,2}[:.]\d{2}", w["t"]) for w in words)
 
 def banner(cols):
     """loading screen cue from the bar probe points: one flat colour across the top (measured 0/127/47 on 13 of 14; a logo covers x 1850, y 56).
@@ -393,6 +418,7 @@ class Run:
         self.gate, self.wait, self.idle_n, self.t_full, self.idle, self.fg_seen = True, .25, 0, 0, False, False
         self.lit_now, self.down, self.restarted = set(), False, False
         self.pre, self.t_pre, self.t_load, self.sleep_until = None, 0, 0, 0  # pre: map/mode from the loading screen; reset() keeps it
+        self.place, self.queued, self.t_loadfail = None, "", 0  # place: menu | queue | match | None (unknown: the header read decides)
 
     def reset(self):
         for k in self.m.t_first: self.o.drop(k)
@@ -422,6 +448,9 @@ class Run:
         if self.o.banner and not bar and now - self.t_load > 3:  # one OCR at most every 3 s, for a sky that looks like a banner
             self.t_load = now; got = parse_loading(self.o.region("loading", LOADREG, 2))
             if got: return self.loading(got, now)
+            if self.o.last and now - self.t_loadfail > 60:  # a banner with text but no map: keep the evidence (20 Dec: ~7 loading screens went unlogged)
+                self.t_loadfail = now; self.log("loading banner, map unread", {"words": " ".join(w["t"] for w in self.o.last)[:120]})
+                self.o.grab("loadfail", LOADREG); self.o.keep("loadfail"); self.o.drop("loadfail")
         if self.gate and self.is_idle(bar, now): return None
         # stage 2: which screen (header OCR, only on a change)
         if (probes, bar) != self.pat or ((not lit or self.m.kind is None) and now - self.t_strip > 2) or (self.m.kind == "after" and "hdr" not in self.m.st and now - self.t_strip > 1.5):
@@ -450,14 +479,27 @@ class Run:
             if self.idle: self.idle = False; self.log("watching closely")
             self.idle_n, self.wait = 0, (.12 if bar and not m.saved else .25)  # summary open: the player may skip a page within a second
             return False
-        if now - self.t_full > 10: self.t_full = now; return False  # the safety-net read
+        if now - self.t_full > (5 if self.place in PLACE_WAIT else 10):  # the safety-net read; a known place is confirmed by its small crop instead
+            self.t_full = now
+            if not (self.place and self.look_place()): return False
         if not between: self.gone_at = None  # a safety-net read with nothing pending must not leave a 'screen gone' timer running; a tournament keeps its 1500 s one
         if not self.idle: self.idle = True; self.log("no match screen: checking lightly")
-        self.idle_n += 1; self.wait = min(2.0, .5 * 1.5 ** self.idle_n)
+        self.idle_n += 1; self.wait = PLACE_WAIT.get(self.place, min(2.0, .5 * 1.5 ** self.idle_n))
         front = game_in_front()
         self.fg_seen = self.fg_seen or bool(front)
         if self.fg_seen and front is False: self.wait = 4.0
         return True
+
+    def look_place(self):
+        """the small read for a known place -> True when it still holds; False: unknown, so the header read decides"""
+        if self.place == "match": return parse_hud(self.o.region("hud", HUDTIME, 2))  # dead or spectating hides it: the header read then
+        p, mode = parse_menu(self.o.region("menu", MENUCORNER, 2))
+        if p == "queue" and self.place != "queue": self.queued = mode
+        self.set_place(p); return p is not None
+
+    def set_place(self, p):
+        if p != self.place: self.log(f"place: {p or 'unknown'}", {"mode": self.queued} if p == "queue" and self.queued else None)
+        self.place = p
 
     # ---- stage 2: the header strip decides the screen ----
     def header(self, probes, bar, lit, now):
@@ -467,6 +509,7 @@ class Run:
         words = self.o.region("strip", STRIP, 2); kind, d = parse_strip(words)
         if kind != m.kind: self.log(f"screen: {kind or 'none'}", {k: v for k, v in d.items() if k in ("result", "mode", "map")})
         m.kind = kind
+        if kind: self.set_place(None)  # a summary: the match is over
         if kind == "after":
             if not m.saved and "hdr" not in m.st:  # after saving, the same screen must not start a second match
                 if not (d.get("map") and d.get("mode")) and m.hdr_try < 3:  # real: "RANKED CASHOUT /" with SEOUL lost on every full-strip read
@@ -484,7 +527,7 @@ class Run:
                 if out: return True, out
             else: m.add(d)
         elif is_menu(words):  # main menu: the match is over, whatever is still open is saved now
-            return True, self.finish()
+            self.set_place("menu"); return True, self.finish()
         elif not lit:
             if not self.gone_at and self.open_tournament(): self.ui(None)  # between rounds: nothing to show
             elif "team" in m.st and "hdr" not in m.st and not m.wait_ui and not m.saved:  # the loading screen before the after-match report
@@ -566,8 +609,10 @@ class Run:
         sure = "rs_delta" in got and got["rs_delta"] == m.rank_last
         m.rank_last = got.get("rs_delta")
         if "rs_delta" in got:
-            m.add(dict(got, mode="Ranked Cashout"), "rank"); self.log("rank", got)
-            self.say("team", f"Rank Score {got['rs_delta']:+d}" + (f" · now {got['rs']:,}" if got.get("rs") else ""), "ok" if got["rs_delta"] >= 0 else "err", sub="Next: team performance")
+            old = m.data.get("rs_delta")  # the block counts from 0 to the final change: a smaller one is a frame of the count (seen: -242 / 20,683, then 0 / 20,924)
+            if old is None or abs(got["rs_delta"]) >= abs(old): m.add(dict(got, mode="Ranked Cashout"), "rank")
+            self.log("rank", got); d = m.data
+            self.say("team", f"Rank Score {d['rs_delta']:+d}" + (f" · now {d['rs']:,}" if d.get("rs") else ""), "ok" if d["rs_delta"] >= 0 else "err", sub="Next: team performance")
         if sure: m.st.add("rank")
         else: m.retry_at["rank"] = time.time() + 1.5
 
@@ -612,8 +657,10 @@ class Run:
 
     def loading(self, got, now):
         """a match is loading: the summary still open (if any) is over, its map and mode are kept as a fallback, and checking sleeps"""
+        if not got.get("mode") and self.queued: got = dict(got, mode=self.queued)  # the mode line was lost: the queue said it
+        self.queued = ""
         nap = NAP["ranked" if self.open_tournament() or got.get("mode") == "Ranked Cashout" else "loading"]
-        self.log("loading screen", dict(got, sleep=nap if self.gate else 0))
+        self.log("loading screen", dict(got, sleep=nap if self.gate else 0)); self.set_place("match")
         out = None
         if not self.open_tournament(): out = self.finish(); self.reset()  # a tournament's later rounds belong to the same match
         self.pre, self.t_pre = got, now

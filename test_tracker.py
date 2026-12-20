@@ -266,10 +266,17 @@ def test_detection_pass():
     assert watch.parse_rank(f("rank1"))["rs_delta"] == -23
     g = watch.parse_rank([w for w in f("rank2") if w["t"] != "+85B"]); assert g["rs_delta"] == 85, g  # no signed total: the row sum
     o = FakeScreen(); r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.m.ranked = True
-    o.reads[watch.RANKBOX] = [w for w in f("rank2") if w["t"] != "+85B"]; r.rank_read()
-    assert r.m.data["rs_delta"] == 85 and "rank" not in r.m.st  # the block counts up: one read is not enough
-    o.reads[watch.RANKBOX] = f("rank1"); r.m.retry_at.clear(); r.rank_read(); assert r.m.data["rs_delta"] == -23 and "rank" not in r.m.st
-    r.m.retry_at.clear(); r.rank_read(); assert r.m.data["rs_delta"] == -23 and "rank" in r.m.st  # two equal reads: it has stopped
+    o.reads[watch.RANKBOX] = f("rank1"); r.rank_read()
+    assert r.m.data["rs_delta"] == -23 and "rank" not in r.m.st  # the block counts up: one read is not enough
+    o.reads[watch.RANKBOX] = [w for w in f("rank2") if w["t"] != "+85B"]; r.m.retry_at.clear(); r.rank_read(); assert r.m.data["rs_delta"] == 85 and "rank" not in r.m.st
+    r.m.retry_at.clear(); r.rank_read(); assert r.m.data["rs_delta"] == 85 and "rank" in r.m.st  # two equal reads: it has stopped
+    W = lambda t, x, y: {"t": t, "x": x, "y": y}  # match #19: the final change, then a frame from the start of the count
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.m.ranked = True
+    for blk in ([W("FINISHING", .21, .88), W("-242", .5, .88), W("-242RS", .63, .92), W("20,683B", .74, .92)], [W("FINISHING", .21, .88), W("ORS", .5, .88), W("20,924B", .74, .92)]):
+        o.reads[watch.RANKBOX] = blk; r.m.retry_at.clear(); r.rank_read()
+    assert (r.m.data["rs_delta"], r.m.data["rs"]) == (-242, 20683), r.m.data
+    g = watch.parse_rank([W("60,519RS", .882, .525), W("FINISHING", .21, .88), W("+996", .5, .88), W("21,679B", .74, .92)])
+    assert g["rs"] == 21679, g  # match #20: no UPDATE header read, a bracket team's score below mid-screen is not ours
     # a garbled first header while tabs are lit is read again; once read, a later garbled read does not overwrite it
     class Hdr(FakeScreen):
         strips = []
@@ -470,4 +477,26 @@ def test_steam_wrap():
     r.m.add({"result": "win", "kills": 7}); assert r.leftover()["kills"] == 7 and r.leftover() is None
     r.m.add({"kills": 3}); r.m.saved = True; assert r.leftover() is None  # already saved: not again
 
-if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); print("ok2")
+def test_places():
+    """menu -> queue -> loading -> match from small crops (layouts from screenshots, 20 Dec); a header read only when the place is unknown"""
+    import watch
+    f = lambda n: json.load(open(f"fixtures/{n}.json", encoding="utf-8"))
+    W = lambda t, x, y: {"t": t, "x": x, "y": y}
+    assert watch.parse_menu(f("menu_queue")) == ("queue", "Quick Cash")  # real OCR of the screenshots
+    assert watch.parse_menu(f("menu_idle")) == ("menu", "") and watch.parse_menu(f("menu_loading")) == (None, "") and watch.parse_menu([]) == (None, "")
+    assert watch.parse_queue([W("RANKED", .63, .96), W("CASHOUT", .67, .96)]) == "Ranked Cashout"
+    assert watch.parse_hud(f("hud")) and watch.parse_hud([W("28:20", .5, .05)]) and not watch.parse_hud([W("175/175", .04, .9)])
+    o, logs = FakeScreen(), []; r = watch.Run(o, "LAMP_POST", lambda *a: logs.append(a), lambda *a: None)
+    r.step(); assert r.place == "menu"  # the header read found the nav bar (FakeScreen's empty screen is the menu)
+    o.reads[watch.MENUCORNER] = [w for w in f("menu_queue") if w["t"] != "QUICKCASH"] + [W("RANKED", .63, .96), W("CASHOUT", .67, .96)]
+    r.t_full = 0; r.step(); assert (r.place, r.queued, r.wait) == ("queue", "Ranked Cashout", 1.0), (r.place, r.queued, r.wait)
+    o.banner = True; o.reads[watch.LOADREG] = [W("SEOUL", .05, .18)]; r.step()  # the mode line lost: the queue fills it, and the ranked nap
+    assert r.place == "match" and r.pre["mode"] == "Ranked Cashout" and r.sleep_until - time.time() > watch.NAP["loading"], r.pre
+    o.banner = False; r.sleep_until = 0; o.reads[watch.HUDTIME] = f("hud"); r.t_full = 0; r.step()
+    assert r.place == "match"  # the HUD held: no header read (it would have seen the menu)
+    o.reads[watch.HUDTIME] = []; r.t_full = r.t_strip = 0; r.step(); assert r.place == "menu"  # HUD gone: the header read decides
+    o.banner, o.reads[watch.LOADREG], r.t_load = True, [W("XQZV", .1, .18)], 0; r.step()
+    assert o.kept == "loadfail" and any("map unread" in l[0] for l in logs)  # a banner with text but no map: logged, picture kept
+    n = len(logs); r.t_load = 0; r.step(); assert len(logs) == n  # once a minute at most
+
+if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); test_places(); print("ok2")
