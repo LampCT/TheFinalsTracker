@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>THE FINALS · Match history</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>THE FINALS <span>match history</span></h1>
+  <div class="meta"><span id="updated"></span><button id="csv" title="Download the filtered matches">Export CSV</button></div>
+</header>
+<section id="tiles" class="tiles"></section>
+<section class="filters">
+  <select id="f-range"><option value="0">All time</option><option value="1">Today</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select>
+  <select id="f-mode"></select><select id="f-map"></select>
+  <select id="f-result"><option value="">Any result</option><option>win</option><option>loss</option><option>other</option></select>
+</section>
+<section class="card" id="trend"></section>
+<section class="card table-wrap"><table id="t"><thead></thead><tbody></tbody></table><p id="empty" class="empty" hidden></p></section>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
