@@ -18,6 +18,6 @@ Saves your THE FINALS match stats automatically: result, mode, map, kills, death
 4. In Steam, right-click THE FINALS → Properties → Launch Options, and paste the line the installer showed.
 5. Play as usual. Open **Match history** in the folder to see your matches. (Without the launch option, start the game from the **THE FINALS + Tracker** shortcut instead.)
 
-Portable: everything stays in that folder. Delete the folder to uninstall.
+Portable: everything stays in that folder. To uninstall, clear the Launch Options in Steam, then delete the folder.
 
 Requires Windows 10 or 11 and THE FINALS on Steam.
