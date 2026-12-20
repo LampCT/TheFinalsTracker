@@ -258,7 +258,7 @@ class Session:
         return out
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console flash when started from pythonw
-GAME = "Discovery-d.exe"  # THE FINALS' process name (seen in tasklist)
+GAME = "Discovery-*"  # THE FINALS runs as Discovery-d.exe (seen in tasklist); the install also holds Discovery-e.exe. Not the Discovery.exe launcher
 
 def game_in_front():
     """True/False/None: is THE FINALS the foreground window? Its title carries invisible characters and its window class changes every launch,
@@ -272,7 +272,7 @@ def game_in_front():
 
 def game_running(name=GAME):
     r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"], capture_output=True, text=True, creationflags=NOWIN)
-    return name.lower() in r.stdout.lower()
+    return name.rstrip("*").lower() in r.stdout.lower()  # tasklist takes a trailing * as a wildcard
 
 def prune_runs(root, keep=5):
     """picture folders (or pictures) pile up: keep the newest few"""
@@ -281,12 +281,37 @@ def prune_runs(root, keep=5):
 
 APPID = "2073850"  # THE FINALS on Steam (appmanifest_2073850.acf)
 
-def launch(args, game):
+def launch(args, game=GAME, start_game=True):
     """what the shortcut runs: start the watcher (it waits for the game and ends with it), then ask Steam to start the game"""
     exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     subprocess.Popen([exe if os.path.exists(exe) else sys.executable, SELF, "--stop-with-game", "--game", game] + args,
                      creationflags=NOWIN | subprocess.DETACHED_PROCESS, close_fds=True)
-    if not game_running(game): os.startfile(f"steam://rungameid/{APPID}")
+    if start_game and not game_running(game): os.startfile(f"steam://rungameid/{APPID}")
+
+def wrap_line():
+    """what to paste into Steam: THE FINALS > Properties > Launch Options. Steam puts its own game command where %command% is"""
+    exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{exe if os.path.exists(exe) else sys.executable}" "{SELF}" --wrap %command%'
+
+def split_command(rest):
+    """Steam's command, rejoined where it was split at spaces: if %command% arrives unquoted, 'C:\\Program' 'Files' '(x86)\\...' is one path"""
+    for i in range(1, len(rest) + 1):
+        if os.path.isfile(" ".join(rest[:i])): return [" ".join(rest[:i])] + rest[i:]
+    return rest
+
+def wrap(rest):
+    """Steam launch option '... --wrap %command%': start the watcher, then run the game exactly as Steam asked and wait for it.
+    The game always starts: nothing that goes wrong with the tracker may stop it"""
+    cmd, note = split_command(rest), ""
+    try:
+        cfg = load_config()
+        if cfg.get("player"): launch(["--player", cfg["player"], "--screen", str(cfg.get("screen", -1))], start_game=False)
+        else: note = "no player set: run install"
+    except Exception as e: note = f"watcher not started: {type(e).__name__}: {e}"
+    try:  # one line, rewritten each launch: how Steam passed its command, and whether the watcher started
+        with open(os.path.join(DATA, "wrap.log"), "w", encoding="utf-8") as f: f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {rest!r} -> {cmd!r} {note}\n")
+    except OSError: pass
+    if cmd: raise SystemExit(subprocess.call(cmd))
 
 def single_instance():
     """one watcher at a time (two would save every match twice): a named mutex that dies with the process"""
@@ -640,6 +665,7 @@ class Run:
                 f"Screens disagreed: {note}" if note else " · ".join(x for x in parts if x), ("ok" if r == "win" else "err") if ok else "warn", self.steps(), 15)
 
 def main():
+    if "--wrap" in sys.argv: return wrap(sys.argv[sys.argv.index("--wrap") + 1:])  # before anything that could fail: the game must start
     cfg = load_config()
     ap = argparse.ArgumentParser(prog="FinalsTracker"); ap.add_argument("--player", default=cfg.get("player", "")); ap.add_argument("--res", default=cfg.get("res", "1920x1080"))
     ap.add_argument("--screen", type=int, default=cfg.get("screen", -1), help="monitor index, see --list"); ap.add_argument("--list", action="store_true")

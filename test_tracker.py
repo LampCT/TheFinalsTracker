@@ -439,4 +439,21 @@ def test_loading_screen():
     assert r.step() is None and r.m.data == {"kills": 3}  # between tournament rounds: the match stays open
     r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.gate = False; r.step(); assert r.sleep_until == 0 and r.pre  # --poll-always: read, no sleep
 
-if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); print("ok2")
+def test_steam_wrap():
+    """Steam launch option '... --wrap %command%': the command is rebuilt if it arrives split at spaces, and the game starts whatever the tracker does"""
+    import os, tempfile, watch
+    d = tempfile.mkdtemp(); g = os.path.join(d, "The Finals", "Discovery.exe"); os.makedirs(os.path.dirname(g)); open(g, "w").close()
+    assert watch.split_command(g.split(" ") + ["-x"]) == [g, "-x"] and watch.split_command([g]) == [g]
+    assert watch.split_command(["nothing", "here"]) == ["nothing", "here"]  # not a file: passed on as it is
+    assert watch.game_running("NoSuchGame-*") is False and watch.GAME == "Discovery-*"
+    ran, real = [], (watch.launch, watch.load_config, watch.subprocess.call, watch.DATA)
+    def boom(*a, **k): raise OSError("helper missing")
+    watch.launch, watch.load_config, watch.subprocess.call, watch.DATA = boom, lambda: {"player": "LAMP_POST"}, lambda c: ran.append(c) or 0, d
+    try:
+        try: watch.wrap(g.split(" ")); assert False
+        except SystemExit as e: assert e.code == 0
+    finally: watch.launch, watch.load_config, watch.subprocess.call, watch.DATA = real
+    assert ran == [[g]], ran  # the tracker failed, the game still started
+    assert "watcher not started: OSError" in open(os.path.join(d, "wrap.log"), encoding="utf-8").read()
+
+if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); print("ok2")

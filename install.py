@@ -49,4 +49,12 @@ def main(cmd, argv):
     res = a.res or cfg.get("res", "1920x1080")
     with open(os.path.join(watch.DATA, "config.json"), "w", encoding="utf-8") as f: json.dump({"player": player, "screen": screen, "res": res}, f)
     watch.ocr_script(); watch.refresh_web(); make_shortcut()
-    print(f"installed in {watch.DATA} (keep the .pyz there; move the folder and run install again)\nshortcut: {shortcut_path()}\nhistory page: {os.path.join(watch.WEB, 'index.html')} (also the Match history shortcut)\nplayer {player}, screen {screen}, {res}\nStart THE FINALS from the shortcut; the tracker ends with the game.")
+    line = watch.wrap_line(); copied = sys.stdout.isatty() and copy_text(line)  # a person is reading (not a test or a pipe)
+    print(f"installed in {watch.DATA} (keep the .pyz there; move the folder and run install again)\nhistory page: {os.path.join(watch.WEB, 'index.html')} (also the Match history shortcut)\nplayer {player}, screen {screen}, {res}\n"
+          f"\nTo track every launch (library, tray menu, desktop): in Steam, right-click THE FINALS > Properties > Launch Options, and paste{' (it is on your clipboard)' if copied else ''}:\n\n  {line}\n"
+          f"\nOr start the game from the shortcut in this folder: {shortcut_path()}\nThe tracker ends with the game.")
+
+def copy_text(text):
+    """put the launch line on the clipboard (through the environment: quotes in a path must not break the command)"""
+    try: return subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value $env:FT_TEXT"], env=dict(os.environ, FT_TEXT=text), creationflags=watch.NOWIN).returncode == 0
+    except OSError: return False
