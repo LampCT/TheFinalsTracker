@@ -1,4 +1,4 @@
-import json, os, tempfile
+import json, os, tempfile, time
 import tracker
 
 def test_all():
@@ -440,6 +440,12 @@ def test_loading_screen():
     assert "map" not in r.finish()  # a loading screen from long ago is not used
     r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.m.tourney = True; r.m.add({"kills": 3}); r.t_load = 0
     assert r.step() is None and r.m.data == {"kills": 3}  # between tournament rounds: the match stays open
+    assert r.sleep_until - time.time() > watch.NAP["loading"]  # a round's loading screen (mode unread): the long ranked nap
+    r.sleep_until = 0; o.banner = False; r.t_full = time.time(); r.step()
+    assert r.idle and r.wait > .25  # after the nap: checked lightly, not 4x a second with an OCR every 2 s
+    o.banner = True
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); o.reads[watch.LOADREG] = f("load_ranked"); r.step()
+    assert r.sleep_until - time.time() > watch.NAP["loading"]  # round 1, known from the loading screen alone
     r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.gate = False; r.step(); assert r.sleep_until == 0 and r.pre  # --poll-always: read, no sleep
 
 def test_steam_wrap():

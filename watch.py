@@ -206,7 +206,9 @@ def parse_round(words):
     return (int(m[1]), int(m[2])) if m else None
 
 LOADREG = (40, 80, 960, 350)  # loading screen: the map in big letters on the top banner, the mode title just under the banner
-SLEEP = 180  # after a loading screen nothing is checked for this long; the shortest real gap from one summary to the next was 651 s (10 logged matches)
+# after a loading screen nothing is checked for this long. Evidence: the shortest summary-to-summary gap was 651 s (10 logged matches);
+# ranked rounds took 633-700 s from loading screen to summary (3 rounds, 20 Dec), so 480 keeps a 150 s margin
+NAP = {"loading": 180, "ranked": 480}
 
 def parse_loading(words):
     """loading screen before a match (seen: 'BERNAL' over 'POINT BREAK' / 'RANKED TOURNAMENT/ KNOCKOUT ROUNDS') -> {map, mode} or {}"""
@@ -443,12 +445,13 @@ class Run:
         """no match screen and nothing pending (gameplay, loading, queue, menu): look again later, with growing gaps (0.5 s to 2 s; 4 s while another
         window is in front). A full header read every 10 s stays as a safety net in case the bar ever changes colour."""
         m = self.m
-        if bar or any(m.unread.values()) or m.kind is not None or m.saved or m.data or m.st or m.tourney:
+        between = self.open_tournament() and m.kind is None and not any(m.unread.values())  # between ranked rounds: ~10 min of play, nothing to read
+        if bar or not between and (any(m.unread.values()) or m.kind is not None or m.saved or m.data or m.st or m.tourney):
             if self.idle: self.idle = False; self.log("watching closely")
             self.idle_n, self.wait = 0, (.12 if bar and not m.saved else .25)  # summary open: the player may skip a page within a second
             return False
         if now - self.t_full > 10: self.t_full = now; return False  # the safety-net read
-        self.gone_at = None  # a safety-net read with nothing pending must not leave a 'screen gone' timer running
+        if not between: self.gone_at = None  # a safety-net read with nothing pending must not leave a 'screen gone' timer running; a tournament keeps its 1500 s one
         if not self.idle: self.idle = True; self.log("no match screen: checking lightly")
         self.idle_n += 1; self.wait = min(2.0, .5 * 1.5 ** self.idle_n)
         front = game_in_front()
@@ -609,11 +612,12 @@ class Run:
 
     def loading(self, got, now):
         """a match is loading: the summary still open (if any) is over, its map and mode are kept as a fallback, and checking sleeps"""
-        self.log("loading screen", got)
+        nap = NAP["ranked" if self.open_tournament() or got.get("mode") == "Ranked Cashout" else "loading"]
+        self.log("loading screen", dict(got, sleep=nap if self.gate else 0))
         out = None
         if not self.open_tournament(): out = self.finish(); self.reset()  # a tournament's later rounds belong to the same match
         self.pre, self.t_pre = got, now
-        if self.gate: self.sleep_until = now + SLEEP; self.ui(None)
+        if self.gate: self.sleep_until = now + nap; self.ui(None)
         return out
 
     def finish(self, timeout=False):
