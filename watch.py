@@ -143,8 +143,8 @@ def _amount(tok):
     """'-23' '85' 'ORS' (the zero read as the letter O) '+85B' -> signed int, else None"""
     t = tok.upper().replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-").replace(" ", "")
     if re.fullmatch(r"[O0]R?[S5B]?", t): return 0
-    m = re.fullmatch(r"([+\-*]?)(\d{1,5})(?:R?[S5B])?", t)
-    return None if not m else -int(m[2]) if m[1] == "-" else int(m[2])
+    m = re.fullmatch(r"([+\-*]?)(\d{1,5}|\d{1,2}[,.]\d{3})(?:R?[S5B])?", t)  # 1st place gives +1,0xx: the thousands comma
+    return None if not m else -int(m[2].replace(",", "").replace(".", "")) if m[1] == "-" else int(m[2].replace(",", "").replace(".", ""))
 
 def parse_rank(words):
     """Ranked Cashout, 'Tournament Result' tab (seen in real screens): a RANK SCORE UPDATE block at the bottom with rows
@@ -163,13 +163,12 @@ def parse_rank(words):
             if p: out["place"] = p
         v = next((a for w in cells if .45 < w["x"] < .58 and (a := _amount(w["t"])) is not None), None)
         if v is not None: rows.append(v)
-    big = next((int(m[1]) for w in words if w["x"] >= .58 and w["y"] > top
-                and (m := re.fullmatch(r"([+\-\u2212]\d{1,4})\s?(?:R?[S5B])?", w["t"].upper().replace("\u2212", "-")))), None)
+    big = next((_amount(w["t"]) for w in words if w["x"] >= .58 and w["y"] > top and w["t"][:1] in "+-\u2212\u2013\u2014" and _amount(w["t"]) is not None), None)
     delta = big if big is not None else sum(rows) if rows and row("FINISH") else None
     if delta is not None and abs(delta) <= 5000: out["rs_delta"] = delta
     for w in words:
         m = re.search(r"(\d{1,2}),(\d{3})", w["t"])
-        if m and w["x"] >= .58 and w["y"] > top: out["rs"] = int(m[1] + m[2]); break
+        if m and w["x"] >= .58 and w["y"] > top and w["t"][:1] not in "+-\u2212\u2013\u2014": out["rs"] = int(m[1] + m[2]); break
     return out
 
 def parse_prog(words, player=None):

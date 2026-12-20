@@ -141,6 +141,9 @@ def test_ranked_and_gap():
     g = watch.parse_rank(f("rank1.json")); assert (g["rs_delta"], g["place"]) == (-23, 3), g
     g = watch.parse_rank(f("rank2.json")); assert (g["rs_delta"], g["rs"]) == (85, 53550), g
     g = watch.parse_rank(f("rank3.json")); assert (g["rs_delta"], g["rs"]) == (-544, 19624), g  # 1080p capture, em dash minus, no signed total
+    first = [W("FINISHING", .21, .88), W("1/8", .4, .88), W("+1,050", .5, .88), W("BONUS", .27, .96), W("+53", .5, .96)]
+    g = watch.parse_rank(first + [W("+1,103B", .63, .92), W("*20,524B", .73, .92)]); assert (g["rs_delta"], g["rs"], g["place"]) == (1103, 20524, 1), g  # 1st place: thousands comma
+    g = watch.parse_rank(first); assert g["rs_delta"] == 1103, g  # no signed total: the row sum keeps the comma row
     assert watch.parse_strip([W("SUMMARY", .09, .03), W("6THPUC/NWfTOURNAMfNT", .46, .03)]) == ("team", {"place": 6})
     assert watch.parse_rank([W("DAMAGE", .3, .3), W("3,100", .4, .3)]) == {}
     assert watch.parse_strip([W("SUMMARY", .09, .04), W("3RD", .35, .04), W("PLACEINTHETOURNAMENT", .45, .04)]) == ("team", {"place": 3})
