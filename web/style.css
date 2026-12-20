@@ -14,7 +14,7 @@ button:hover, select:hover { border-color:#3a414c; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:16px; }
 #trend { display:grid; gap:10px; } #trend h3 { margin:0; font-size:12px; font-weight:500; color:var(--dim); text-transform:uppercase; letter-spacing:.06em; }
 .form { display:flex; gap:4px; flex-wrap:wrap; } .form i { width:14px; height:14px; border-radius:4px; background:var(--other); } .form i.win { background:var(--win); } .form i.loss { background:var(--loss); }
-svg { width:100%; height:90px; display:block; } svg polyline { fill:none; stroke:var(--blue); stroke-width:2; } svg line { stroke:var(--line); } svg circle { fill:var(--blue); } svg text { fill:var(--dim); font-size:10px; }
+svg { display:block; overflow:visible; } svg polyline { fill:none; stroke:var(--blue); stroke-width:2; } svg line { stroke:var(--line); } svg circle { fill:var(--blue); } svg text { fill:var(--dim); font-size:10px; }
 .table-wrap { padding:0; overflow-x:auto; }
 table { width:100%; border-collapse:collapse; white-space:nowrap; }
 th, td { padding:9px 12px; text-align:right; border-bottom:1px solid var(--line); } th:nth-child(-n+3), td:nth-child(-n+3), th:last-child, td:last-child { text-align:left; }

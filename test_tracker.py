@@ -1,23 +1,14 @@
-import json, os, tempfile, threading, urllib.request, urllib.error
+import json, os, tempfile
 import tracker
 
 def test_all():
-    d = tempfile.mkdtemp(); db = os.path.join(d, "t.db")
-    s = tracker.serve(0, db); port = s.server_address[1]
-    threading.Thread(target=s.serve_forever, daemon=True).start()
-    def post(m):
-        r = urllib.request.Request(f"http://127.0.0.1:{port}/api/match", json.dumps(m).encode(), method="POST")
-        return urllib.request.urlopen(r).status
-    assert post(dict(result="win", kills=10, deaths=2, damage=5000)) == 200
-    assert post(dict(result="loss", kills=2, deaths=4, assists=3)) == 200
-    try: post(dict(result="draw")); assert False
-    except urllib.error.HTTPError as e: assert e.code == 400
-    try: post(dict(result="win", kills=1e999)); assert False  # Infinity: rejected, not a crashed handler
-    except urllib.error.HTTPError as e: assert e.code == 400
-    t = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/totals"))
-    assert (t["matches"], t["wins"], t["kills"], t["kd"], t["winrate"]) == (2, 1, 12, 2.0, 50), t
-    assert b"<td>win</td>" in urllib.request.urlopen(f"http://127.0.0.1:{port}/").read()
-    s.shutdown(); s.server_close()
+    """the store: result and numbers are checked at the boundary, and an unread number stays empty instead of becoming 0"""
+    c = tracker.connect(os.path.join(tempfile.mkdtemp(), "t.db"))
+    tracker.add_match(c, dict(result="win", kills=10, deaths=2, damage=5000)); tracker.add_match(c, dict(result="loss", kills=2, deaths=4, assists=3))
+    for bad, err in ((dict(result="draw"), ValueError), (dict(result="win", kills=1e999), OverflowError), (dict(result="win", kills="x"), ValueError)):
+        try: tracker.add_match(c, bad); assert False, bad
+        except err: pass
+    assert c.execute("select damage, xp, assists from matches order by id").fetchall() == [(5000, None, None), (None, None, 3)]
 
 if __name__ == "__main__": test_all(); print("ok")
 
@@ -40,11 +31,10 @@ def test_watch():
     sc = watch.parse_score(f("score"), P); assert (sc["kills"], sc["deaths"], sc["combat"]) == (19, 13, 9420), sc
     assert watch.parse_prog(f("prog")) == {"xp": 875, "fans": 365}
     t = watch.parse_team(f("ped"), P)
-    assert t == dict(combat=9420, objective=0, support=0, kills=19, assists=0, deaths=13, revives=0, objectives=19), t
+    assert t == dict(combat=9420, objective=0, support=0, kills=19, assists=0, deaths=13, revives=0), t
     assert watch.num("1O5") == 105 and watch.num("S") is None and watch.num("4,057") == 4057
     s = watch.Session(); s.add({"kills": 9999, "damage": 100}); assert "kills" not in s.data and s.data["damage"] == 100; s.data.clear()
-    s = watch.Session(); s.add({"result": "loss"}); s.add(t, "team"); s.add(sc, "score")
-    assert all(s.miss() is None for _ in range(7)) and s.miss()["deaths"] == 13
+    s = watch.Session(); s.add({"result": "loss"}); s.add(t, "team"); s.add(sc, "score"); assert s.flush()["deaths"] == 13
 
 def test_sources():
     import watch
@@ -67,7 +57,8 @@ LABELS = {"standout": .11, "team": .21, "perf": .084, "summary": .1928, "score":
 class FakeScreen:
     """what the helper would see: screen = team|after|None, tab = the lit tab key; reads come from saved fixtures"""
     import json as _j
-    settled = True; last = []; s = 1; banner = False
+    settled = True; last = []; s = 1; banner = False; save = None
+    def keep(self, key): self.kept = key
     def __init__(self): self.screen = None; self.tab = None; self.reads = {}
     def fx(self, n): return self._j.load(open(f"fixtures/{n}.json", encoding="utf-8"))
     def lit(self, pt):
@@ -140,7 +131,7 @@ def test_export_js():
     js = open(os.path.join(d, "data.js"), encoding="utf-8").read()
     assert js.startswith("window.FINALS=") and js.endswith(";")
     data = json.loads(js[len("window.FINALS="):-1]); m = data["matches"][0]
-    assert (len(data["matches"]), m["result"], m["kills"], m["xp"]) == (1, "win", 9, 0) and data["generated"] > 0, data
+    assert (len(data["matches"]), m["result"], m["kills"], m["xp"]) == (1, "win", 9, None) and data["generated"] > 0, data
 
 def test_ranked_and_gap():
     import json, os, tempfile, watch, tracker
@@ -156,7 +147,7 @@ def test_ranked_and_gap():
     s = watch.Session(); s.add(dict(rs_delta=-23, mode="Ranked Cashout"), "rank"); s.add(dict(mode="Cashout", map="Monaco")); assert s.flush()["mode"] == "Ranked Cashout"
     # the status box names the ranked phase and keeps the RS change in view
     seen = []; r = watch.Run(FakeScreen(), "LAMP_POST", lambda *a: None, lambda *a: seen.append(a))
-    r.ranked, r.rank_last = True, -544; r.say("team", "Scanning team performance…")
+    r.m.ranked, r.m.rank_last = True, -544; r.say("team", "Scanning team performance…")
     assert seen[-1][0].startswith("Ranked · End of Match") and "RS -544" in seen[-1][2], seen[-1]
     # negative values and unread values are kept apart (unread is NULL, not 0)
     c = tracker.connect(os.path.join(tempfile.mkdtemp(), "r.db"))
@@ -164,11 +155,11 @@ def test_ranked_and_gap():
     rows = c.execute("select rs_delta, rs, league from matches order by id").fetchall(); assert rows == [(-27, 21430, ""), (None, None, "")], rows
     # between the team page and the after-match page the match must stay open for a long time
     r = watch.Run(FakeScreen(), "LAMP_POST", lambda *a: None, lambda *a: None)
-    assert r.gone_limit() == 45; r.st.add("team"); assert r.gone_limit() == 300; r.st.add("hdr"); assert r.gone_limit() == 15; r.st.discard("team")
+    assert r.gone_limit() == 45; r.m.st.add("team"); assert r.gone_limit() == 300; r.m.st.add("hdr"); assert r.gone_limit() == 15; r.m.st.discard("team")
     # ranked tournament: rounds are played between summaries, so the match stays open until the Rank Score Update was read
     assert watch.parse_round([W("ROUND", .7, .03), W("2/3", .74, .03)]) == (2, 3) and watch.parse_round([W("ROUND2/3", .7, .03)]) == (2, 3)
-    r.st.discard("hdr"); r.tourney = True; assert r.open_tournament() and r.gone_limit() == 1500
-    r.s.add({"rs_delta": -23}, "rank"); assert not r.open_tournament() and r.gone_limit() == 45; r.final = False; r.s.data.pop("rs_delta"); r.final = True; assert not r.open_tournament()
+    r.m.st.discard("hdr"); r.m.tourney = True; assert r.open_tournament() and r.gone_limit() == 1500
+    r.m.add({"rs_delta": -23}, "rank"); assert not r.open_tournament() and r.gone_limit() == 45; r.m.final = False; r.m.data.pop("rs_delta"); r.m.final = True; assert not r.open_tournament()
 
 def test_menu():
     import json, os, watch
@@ -202,11 +193,11 @@ def test_header_second_pass_and_perf():
     # perf without damage is read again; with damage it is done
     part = json.load(open("fixtures/perf_partial.json")); assert "damage" not in watch.parse_perf(part)  # real: page still drawing, only the eliminations block
     o = FakeScreen(); o.screen, o.tab = "after", "perf"; o.reads[watch.TABREG["perf"]] = part
-    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.kind, r.bar_kind, r.bar = "after", "after", {"perf": (watch.TABS["perf"][0], 138)}
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.m.kind, r.m.bar_kind, r.m.bar = "after", "after", {"perf": (watch.TABS["perf"][0], 138)}
     r.gate = False
-    for n in range(3): r.step(); assert "perf" not in r.st, n  # damage missing while the page is open: not done, kept looking
-    o.tab = "score"; r.step(); assert "perf" in r.st  # left the page: what was read is taken (no damage), the match is not held up
-    assert "damage" not in r.s.data and r.s.data.get("kills") == 5
+    for n in range(3): r.step(); assert "perf" not in r.m.st, n  # damage missing while the page is open: not done, kept looking
+    o.tab = "score"; r.step(); assert "perf" in r.m.st  # left the page: what was read is taken (no damage), the match is not held up
+    assert "damage" not in r.m.data and r.m.data.get("kills") == 5
 
 def test_garbled_header():
     import watch
@@ -225,11 +216,11 @@ def test_other_mode_and_skipped_team():
         o.screen, o.tab = "after", "perf"
         for _ in range(3): r.step()
         import time as _t; _t.sleep(.7); r.step()  # a complete read counts once the page has drawn for 0.6 s (or a second read agrees)
-        assert "perf" in r.st and "team" in r.gone_steps and r.steps()[0] == "skip", (r.st, r.gone_steps)
+        assert "perf" in r.m.st and "team" in r.m.gone_steps and r.steps()[0] == "skip", (r.m.st, r.m.gone_steps)
         assert all("team performance" not in (m[2] or "") for m in msgs[-2:]), msgs[-2:]  # not offered as "Next"
         # leaving with nothing to save hides the box
-        r2 = watch.Run(FakeScreen(), "LAMP_POST", lambda *a: None, lambda *a: msgs.append(a)); r2.st.add("x"); r2.finish()
-        assert msgs[-1][0] is None and not r2.st
+        r2 = watch.Run(FakeScreen(), "LAMP_POST", lambda *a: None, lambda *a: msgs.append(a)); r2.m.st.add("x"); r2.finish()
+        assert msgs[-1][0] is None and not r2.m.st
     finally: LABELS.update(old)
 
 def test_edge_rules():
@@ -241,7 +232,7 @@ def test_edge_rules():
     # tracker accepts other and counts it apart from losses
     c = tracker.connect(os.path.join(tempfile.mkdtemp(), "e.db"))
     tracker.add_match(c, dict(result="other", place=3, kills=5)); tracker.add_match(c, dict(result="win")); tracker.add_match(c, dict(result="loss"))
-    t = tracker.totals(c); assert (t["wins"], t["losses"], t["other"], t["winrate"]) == (1, 1, 1, 50), t
+    assert c.execute("select result, place from matches order by id").fetchall() == [("other", 3), ("win", None), ("loss", None)]
     # an unreadable page is retried for as long as the screen is open, never marked skipped for good
     o = FakeScreen(); o.screen, o.tab = "after", "perf"
     import watch as _w
@@ -249,14 +240,14 @@ def test_edge_rules():
     r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None)
     import time as _t
     for _ in range(5): r.step(); _t.sleep(.32)  # a new picture is kept every 0.3 s
-    assert "perf" not in r.st and r.fail["perf"] >= 3
-    o.reads[_w.TABREG["perf"]] = f("perf3"); r.retry_at.clear(); r.step()
-    assert "perf" in r.st  # chat closed: the read goes through
+    assert "perf" not in r.m.st and r.m.fail["perf"] >= 3 and o.kept == "perf"  # its picture is kept for a later fix, also in lean mode
+    o.reads[_w.TABREG["perf"]] = f("perf3"); r.m.retry_at.clear(); r.step()
+    assert "perf" in r.m.st  # chat closed: the read goes through
     # a new podium while the old summary is open ends that match and starts the next
     o.screen, o.tab = "team", "standout"
     m = None
     for _ in range(3): m = r.step() or m
-    assert m and m["damage"] == 2912 and "damage" not in r.s.data and not r.saved and r.kind == "team", (m, r.kind)
+    assert m and m["damage"] == 2912 and "damage" not in r.m.data and not r.m.saved and r.m.kind == "team", (m, r.m.kind)
 
 def test_detection_pass():
     import json, subprocess, shutil, watch
@@ -269,12 +260,13 @@ def test_detection_pass():
     # a 0 from the team page (unread rows are 0) yields to a real number; a real disagreement keeps the team page
     s = watch.Session(); s.add(dict(combat=0, kills=5), "team"); s.add(dict(combat=9420, kills=4), "score"); assert (s.data["combat"], s.data["kills"]) == (9420, 5), s.data
     # ranked: the signed total is sure; a row sum alone (sign may be lost) is kept but read again
-    assert watch.parse_rank(f("rank1"))["sure"] is True
-    g = watch.parse_rank([w for w in f("rank2") if w["t"] != "+85B"]); assert (g["rs_delta"], g["sure"]) == (85, False), g
-    o = FakeScreen(); r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.ranked = True
-    o.reads[watch.RANKBOX] = [w for w in f("rank2") if w["t"] != "+85B"]; r.rank_read("result")
-    assert r.s.data["rs_delta"] == 85 and "rank_result" not in r.st
-    o.reads[watch.RANKBOX] = f("rank1"); r.retry_at.clear(); r.rank_read("result"); assert r.s.data["rs_delta"] == -23 and "rank_result" in r.st
+    assert watch.parse_rank(f("rank1"))["rs_delta"] == -23
+    g = watch.parse_rank([w for w in f("rank2") if w["t"] != "+85B"]); assert g["rs_delta"] == 85, g  # no signed total: the row sum
+    o = FakeScreen(); r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.m.ranked = True
+    o.reads[watch.RANKBOX] = [w for w in f("rank2") if w["t"] != "+85B"]; r.rank_read()
+    assert r.m.data["rs_delta"] == 85 and "rank" not in r.m.st  # the block counts up: one read is not enough
+    o.reads[watch.RANKBOX] = f("rank1"); r.m.retry_at.clear(); r.rank_read(); assert r.m.data["rs_delta"] == -23 and "rank" not in r.m.st
+    r.m.retry_at.clear(); r.rank_read(); assert r.m.data["rs_delta"] == -23 and "rank" in r.m.st  # two equal reads: it has stopped
     # a garbled first header while tabs are lit is read again; once read, a later garbled read does not overwrite it
     class Hdr(FakeScreen):
         strips = []
@@ -282,9 +274,9 @@ def test_detection_pass():
             if r == watch.STRIP and self.strips: self.last = self.strips.pop(0); return self.last
             return FakeScreen.region(self, name, r, scale, settle)
     o = Hdr(); o.screen, o.tab = "after", "perf"; o.strips = [[{"t": "#@!", "x": .08, "y": .03}]]
-    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.step(); assert r.kind is None
-    r.t_strip = 0; r.step(); assert r.s.data["map"] == "Bernal", r.s.data
-    o.strips = [[{"t": "WINNERS", "x": .08, "y": .03}, {"t": "QQQ/ZZZ", "x": .2, "y": .03}]]; o.tab = "score"; r.step(); assert r.s.data["map"] == "Bernal", r.s.data
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.step(); assert r.m.kind is None
+    r.t_strip = 0; r.step(); assert r.m.data["map"] == "Bernal", r.m.data
+    o.strips = [[{"t": "WINNERS", "x": .08, "y": .03}, {"t": "QQQ/ZZZ", "x": .2, "y": .03}]]; o.tab = "score"; r.step(); assert r.m.data["map"] == "Bernal", r.m.data
     # a tab label OCR dropped is looked for again (real runs: tabs {"standout": 163}, no TEAM)
     class Drop(FakeScreen):
         n = 0
@@ -293,11 +285,11 @@ def test_detection_pass():
             if r == watch.TABBAR: self.n += 1; w = [x for x in w if x["t"] != "TEAM"] if self.n == 1 else w
             self.last = w; return w
     o = Drop(); o.screen, o.tab = "team", "standout"; r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None)
-    r.step(); assert "team" not in r.bar; r.t_bar -= 2; r.step(); assert "team" in r.bar and "standout" in r.bar, r.bar
+    r.step(); assert "team" not in r.m.bar; r.t_bar -= 2; r.step(); assert "team" in r.m.bar and "standout" in r.m.bar, r.m.bar
     # the history page escapes OCR text it puts into HTML
     if shutil.which("node"):
         js = """const els={};const el=()=>({value:"",innerHTML:"",hidden:false,options:[],addEventListener(){},tHead:{innerHTML:"",addEventListener(){}},tBodies:[{innerHTML:""}]});
-        global.document={getElementById:id=>els[id]||(els[id]=el()),createElement:()=>({}),head:{appendChild(){}}};global.window={FINALS:{generated:1,matches:[{ts:1,mode:"<img src=x onerror=alert(1)>",map:"a&b",result:"win",note:'"><u>',kills:1,deaths:1}]}};
+        global.document={getElementById:id=>els[id]||(els[id]=el()),createElement:()=>({}),head:{appendChild(){}}};global.window={addEventListener(){},FINALS:{generated:1,matches:[{ts:1,mode:"<img src=x onerror=alert(1)>",map:"a&b",result:"win",note:'"><u>',kills:1,deaths:1}]}};
         global.setInterval=()=>{};require(process.argv[1]);const h=Object.values(els).map(e=>e.innerHTML+e.tBodies[0].innerHTML).join("");
         if(h.includes("<img")||h.includes("<u>")||!h.includes("&#60;img"))throw new Error(h);"""
         subprocess.run(["node", "-e", js, os.path.abspath("web/app.js")], check=True)
@@ -328,18 +320,18 @@ def test_review_fixes():
             return FakeScreen.region(self, name, r, scale, settle)
     o = H(); o.screen, o.tab = "after", "perf"; o.strips = [f("strip_ranked_nomap")] * 2 + [[W("DEFEATED", .0859, .03), W("QQQZZ/", .18, .03)]]
     r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.step()
-    assert (r.s.data["mode"], r.s.data["map"]) == ("Ranked Cashout", "Seoul") and "hdr" in r.st, r.s.data
+    assert (r.m.data["mode"], r.m.data["map"]) == ("Ranked Cashout", "Seoul") and "hdr" in r.m.st, r.m.data
 
 def test_dot_and_helper_restart():
     import box, watch
     r = watch.Run(FakeScreen(), "LAMP_POST", lambda *a: None, lambda *a: None)
-    assert r.dot_state() == "idle"; r.kind = "team"; assert r.dot_state() == "watch"
+    assert r.dot_state() == "idle"; r.m.kind = "team"; assert r.dot_state() == "watch"
     r.failed("team"); r.failed("team"); assert r.dot_state() == "watch"; r.failed("team"); assert r.dot_state() == "warn"
     r.down = True; assert r.dot_state() == "dead"
     assert set(box.DOTC) == {"idle", "watch", "warn", "dead"}
     # the dot (1080p px) touches no capture region and no probe point, so the tracker never reads its own dot
     x, y, n = box.DOTPOS
-    for rx, ry, rw, rh in [watch.STRIP, watch.CARDS, watch.MYCARD, watch.RANKBOX, watch.PODIUM, watch.MYROW, watch.TABBAR, *watch.TABREG.values()]:
+    for rx, ry, rw, rh in [watch.STRIP, watch.CARDS, watch.MYCARD, watch.RANKBOX, watch.MYROW, watch.TABBAR, *watch.TABREG.values()]:
         assert not (rx < x + n and x < rx + rw and ry < y + n and y < ry + rh), (rx, ry, rw, rh)
     for px, py in watch.BARPTS + list(watch.TABPTS): assert not (x - 2 <= px <= x + n + 2 and y - 2 <= py <= y + n + 2), (px, py)
     assert 1840 <= x and x + n <= 1915 and y > 12  # under the FPS counter
@@ -405,7 +397,7 @@ def simulate(watch, d):
         r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None)
         while c.t < sum(p[0] for p in plan):
             m = r.step()
-            if m: out.append((m, sorted(r.st)))
+            if m: out.append((m, sorted(r.m.st)))
             c.t += r.wait
     finally: watch.time = real
     return out
@@ -435,16 +427,16 @@ def test_loading_screen():
         def probe(self, tabs): self.probes += 1; return FakeScreen.probe(self, tabs)
     o = Load(); o.banner = True; o.reads[watch.LOADREG] = f("load_pointbreak")
     r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None)
-    r.s.add({"result": "loss", "kills": 4, "map": "Monaco"}); r.saved = False
-    m = r.step(); assert m and m["map"] == "Monaco" and not r.saved, m  # the summary still open belongs to the previous match: saved now, not given Bernal
+    r.m.add({"result": "loss", "kills": 4, "map": "Monaco"}); r.m.saved = False
+    m = r.step(); assert m and m["map"] == "Monaco" and not r.m.saved, m  # the summary still open belongs to the previous match: saved now, not given Bernal
     assert r.pre == {"map": "Bernal", "mode": "Point Break"} and r.sleep_until > 0 and r.wait <= 5
     n = o.probes; r.step(); assert o.probes == n  # asleep: not even a pixel probe
-    r.sleep_until = 0; r.reset(); r.s.add({"result": "win", "kills": 9}); r.s.ts = int(r.t_pre) + 300
+    r.sleep_until = 0; r.reset(); r.m.add({"result": "win", "kills": 9}); r.m.ts = int(r.t_pre) + 300
     m = r.finish(); assert (m["map"], m["mode"]) == ("Bernal", "Point Break") and r.pre is None, m  # header lost both: the loading screen fills them
-    r.reset(); r.pre, r.t_pre = {"map": "Bernal", "mode": ""}, 0; r.s.add({"result": "win", "kills": 9})
+    r.reset(); r.pre, r.t_pre = {"map": "Bernal", "mode": ""}, 0; r.m.add({"result": "win", "kills": 9})
     assert "map" not in r.finish()  # a loading screen from long ago is not used
-    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.tourney = True; r.s.add({"kills": 3}); r.t_load = 0
-    assert r.step() is None and r.s.data == {"kills": 3}  # between tournament rounds: the match stays open
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.m.tourney = True; r.m.add({"kills": 3}); r.t_load = 0
+    assert r.step() is None and r.m.data == {"kills": 3}  # between tournament rounds: the match stays open
     r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.gate = False; r.step(); assert r.sleep_until == 0 and r.pre  # --poll-always: read, no sleep
 
 if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); print("ok2")

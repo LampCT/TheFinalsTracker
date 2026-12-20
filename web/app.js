@@ -5,7 +5,7 @@ const COLS = [["ts", "When"], ["mode", "Mode"], ["map", "Map"], ["result", "Resu
   ["damage", "Damage"], ["combat", "Combat"], ["support", "Support"], ["objective", "Obj"], ["revives", "Rev"], ["xp", "XP"], ["fans", "Fans"], ["note", "Note"]];
 const state = { sort: "ts", dir: -1, generated: 0 };
 const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);  // match text comes from OCR: never raw HTML
-const num = v => (v == null ? 0 : v), fmt = v => (v == null ? "" : v.toLocaleString());
+const fmt = v => (v == null ? "" : v.toLocaleString());
 const kd = m => (m.deaths ? m.kills / m.deaths : m.kills || 0);
 const matches = () => (window.FINALS && window.FINALS.matches || []).map(m => ({ ...m, kd: kd(m) }));
 
@@ -22,10 +22,12 @@ function filtered(all) {
 
 function tiles(rows) {
   const n = rows.length, w = rows.filter(m => m.result === "win").length, l = rows.filter(m => m.result === "loss").length, o = n - w - l;
-  const sum = k => rows.reduce((a, m) => a + num(m[k]), 0), avg = k => (n ? Math.round(sum(k) / n) : 0);
+  const read = k => rows.map(m => m[k]).filter(v => v != null);  // an unread number is empty, not 0: averages use the read ones only
+  const avg = k => { const v = read(k); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : "–"; };
+  const both = rows.filter(m => m.kills != null && m.deaths != null), kills = both.reduce((a, m) => a + m.kills, 0), deaths = both.reduce((a, m) => a + m.deaths, 0);
   const ranked = rows.filter(m => m.rs_delta != null), rsSum = ranked.reduce((a, m) => a + m.rs_delta, 0);
   const t = [["Matches", n, ""], ["Record", `${w}–${l}${o ? ` (+${o})` : ""}`, w >= l ? "win" : "loss"], ["Win rate", w + l ? Math.round(100 * w / (w + l)) + "%" : "–", ""],
-    ["K/D", sum("deaths") ? (sum("kills") / sum("deaths")).toFixed(2) : sum("kills"), ""], ["Avg elims", avg("kills"), ""], ["Avg damage", fmt(avg("damage")), ""], ["Avg combat", fmt(avg("combat")), ""]].concat(ranked.length ? [["Avg RS / match", (rsSum / ranked.length > 0 ? "+" : "") + (rsSum / ranked.length).toFixed(0), ""],
+    ["K/D", deaths ? (kills / deaths).toFixed(2) : kills, ""], ["Avg elims", avg("kills"), ""], ["Avg damage", fmt(avg("damage")), ""], ["Avg combat", fmt(avg("combat")), ""]].concat(ranked.length ? [["Avg RS / match", (rsSum / ranked.length > 0 ? "+" : "") + (rsSum / ranked.length).toFixed(0), ""],
     ["Avg placement", (ranked.filter(m => m.place).reduce((a, m) => a + m.place, 0) / (ranked.filter(m => m.place).length || 1)).toFixed(1), ""]] : []);
   $("tiles").innerHTML = t.map(([k, v, c]) => `<div class="tile ${c}"><b>${v}</b><small>${k}</small></div>`).join("");
 }
@@ -33,11 +35,15 @@ function tiles(rows) {
 function trend(rows) {
   const r = [...rows].sort((a, b) => a.ts - b.ts).slice(-30);
   if (!r.length) { $("trend").hidden = true; return; } $("trend").hidden = false;
-  const max = Math.max(1, ...r.map(m => m.kd)), W = 600, H = 90, step = r.length > 1 ? W / (r.length - 1) : 0;
-  const pts = r.map((m, i) => [r.length > 1 ? i * step : W / 2, H - 14 - (m.kd / max) * (H - 28)]);
+  // drawn at the card's real width in pixels: a fixed viewBox stretched to fit squashed the dots and the labels
+  const W = Math.max(200, ($("trend").clientWidth || 0) - 32), H = 120, L = 28, top = 10, bot = 16;
+  const max = Math.max(1, ...r.map(m => m.kd)), y = v => top + (1 - v / max) * (H - top - bot);
+  const x = i => (r.length > 1 ? L + i * (W - L - 8) / (r.length - 1) : (W + L) / 2);
+  const pts = r.map((m, i) => [x(i).toFixed(1), y(m.kd).toFixed(1)]);
   $("trend").innerHTML = `<h3>Recent form (last ${r.length})</h3><div class="form">${r.map(m => `<i class="${esc(m.result)}" title="${new Date(m.ts * 1000).toLocaleString()} · ${esc(m.result)}"></i>`).join("")}</div>
-    <h3>K/D per match</h3><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><line x1="0" x2="${W}" y1="${H - 14 - (1 / max) * (H - 28)}" y2="${H - 14 - (1 / max) * (H - 28)}"/>
-    <polyline points="${pts.map(p => p.join(",")).join(" ")}"/>${pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="3"><title>K/D ${r[i].kd.toFixed(2)}</title></circle>`).join("")}<text x="2" y="10">${max.toFixed(1)}</text></svg>`;
+    <h3>K/D per match</h3><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><line x1="${L}" x2="${W}" y1="${y(1)}" y2="${y(1)}"/>
+    <text x="0" y="${top + 4}">${max.toFixed(1)}</text><text x="0" y="${y(1) + 4}">1.0</text><text x="0" y="${H - bot + 4}">0</text>
+    <polyline points="${pts.map(p => p.join(",")).join(" ")}"/>${pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="3.5"><title>${new Date(r[i].ts * 1000).toLocaleDateString()} · K/D ${r[i].kd.toFixed(2)}</title></circle>`).join("")}</svg>`;
 }
 
 function table(rows) {
@@ -66,6 +72,7 @@ function render() {
 
 $("t").tHead.addEventListener("click", e => { const k = e.target.dataset.k; if (!k) return; state.dir = state.sort === k ? -state.dir : -1; state.sort = k; render(); });
 ["f-range", "f-mode", "f-map", "f-result"].forEach(id => $(id).addEventListener("change", render));
+let resizing; window.addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(render, 100); });  // the graph follows the window width
 $("csv").addEventListener("click", () => {
   const rows = filtered(matches()), keys = ["ts", "mode", "map", "result", "place", "rs_delta", "kills", "deaths", "assists", "damage", "combat", "support", "objective", "revives", "xp", "fans", "note"];
   const q = v => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;

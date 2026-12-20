@@ -22,4 +22,4 @@ Delete the folder. To remove only the shortcuts and keep your history, run `pyth
 
 ---
 
-Developers: `python build.py` builds `dist/FinalsTracker.pyz`; `python test_tracker.py` runs the tests. Notes are in RECOMMENDATION.md, RESEARCH.md and EDGE_CASES.md.
+Developers: `python build.py` builds `dist/FinalsTracker.pyz`; `python test_tracker.py` runs the tests. Notes are in RECOMMENDATION.md and RESEARCH.md.

@@ -1,8 +1,9 @@
 """Watch the screen for THE FINALS after-match screens and record the match. Windows built-in OCR, plain screenshots only.
 Run: python watch.py --player LAMP_POST --screen N [--res 1920x1080] [--lean] | --list
-Default is full capture (every page/tab once, crops + OCR json saved under %LOCALAPPDATA%/FinalsTracker/runs) to calibrate;
---lean skips tabs whose data is already known."""
-import argparse, difflib, json, os, re, shutil, subprocess, sys, threading, time
+Pipeline per loop: look (a few pixels: summary bar, tab highlights, loading banner) -> which screen (header OCR, only on a change)
+-> read the pages (capture first, OCR afterwards) -> close the match (all pages read, menu, loading screen or timeout).
+Run from source it saves its captures in the runs folder to calibrate; --lean (and the game shortcut) saves only pictures of pages that keep failing."""
+import argparse, collections, difflib, json, os, re, shutil, subprocess, sys, threading, time
 import tracker
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,7 +51,13 @@ TABS = {"perf": (108, 138), "summary": (326, 138), "score": (493, 138), "prog": 
 TABREG = {"perf": (150, 300, 1120, 540), "score": (130, 190, 1660, 580), "prog": (100, 595, 1720, 90)}
 PERF = {"kills": (.333, .32), "kd": (.613, .32), "damage": (.322, .496), "support": (.335, .668), "assists": (.62, .668)}
 CARD_X = (.175, .3375, .5, .662, .824)
-ROWS = {"combat": .6446, "objective": .672, "support": .6995, "kills": .7257, "assists": .7535, "deaths": .7804, "revives": .808, "objectives": .836}
+# fast reads: my card is the middle one and my scoreboard row the top one; the full regions are the fallback
+MYCARD = (810, 195, 300, 730)
+MYROW = (350, 222, 1400, 58)
+RANKBOX = (200, 600, 1500, 460)  # ranked "Rank Score Update" block at the bottom of the Tournament Result tab
+TABBAR = (100, 90, 800, 60)  # tab names; found by label because other modes have different tabs in other places
+TABKEY = (("TOURN", "result"), ("ROUND", "round"), ("STANDOUT", "standout"), ("TEAM", "team"), ("PERS", "perf"), ("MATCH", "summary"), ("SCORE", "score"), ("PROG", "prog"))
+ROWS = {"combat": .6446, "objective": .672, "support": .6995, "kills": .7257, "assists": .7535, "deaths": .7804, "revives": .808}  # an 8th row under revives is not stored
 
 def num(t):
     if len(t) > 1 and sum(c.isdigit() for c in t) >= len(t) / 2:  # mostly digits: fix lookalikes
@@ -112,7 +119,7 @@ def parse_strip(words):
 
 OTHER = ("OBJECT", "REVIV", "STREAK")  # labels of stats we do not read from this page
 
-def parse_perf(words):
+def parse_perf(words, player=None):
     p = {k: near(words, *a) for k, a in PERF.items()}
     for k, (x, y) in PERF.items():  # ranked has OBJECTIVE where other modes have ASSISTS (real: assists=1700): the label beside it decides
         if any(abs(w["y"] - y) < .02 and x - .25 < w["x"] < x - .08 and w["t"].upper().startswith(OTHER) for w in words): p[k] = None
@@ -159,13 +166,13 @@ def parse_rank(words):
     big = next((int(m[1]) for w in words if w["x"] >= .58 and w["y"] > top
                 and (m := re.fullmatch(r"([+\-\u2212]\d{1,4})\s?(?:R?[S5B])?", w["t"].upper().replace("\u2212", "-")))), None)
     delta = big if big is not None else sum(rows) if rows and row("FINISH") else None
-    if delta is not None and abs(delta) <= 5000: out["rs_delta"] = delta; out["sure"] = big is not None  # a row sum loses the sign if OCR drops the "-"
+    if delta is not None and abs(delta) <= 5000: out["rs_delta"] = delta
     for w in words:
         m = re.search(r"(\d{1,2}),(\d{3})", w["t"])
         if m and w["x"] >= .58 and w["y"] > top: out["rs"] = int(m[1] + m[2]); break
     return out
 
-def parse_prog(words):
+def parse_prog(words, player=None):
     d = {}
     for w in words:
         m = re.fullmatch(r"\+(\d[\d,]*)", w["t"])
@@ -217,14 +224,21 @@ def banner(cols):
     ref = cols[3]  # x 1000, y 8
     return max(ref) > 60 and not bar_pixel(*ref) and sum(all(abs(a - b) <= 8 for a, b in zip(c, ref)) for c in cols) >= 12
 
-LIMITS = {"kills": 150, "deaths": 150, "assists": 150, "revives": 100, "objectives": 150, "damage": 60000, "combat": 60000,
+LIMITS = {"kills": 150, "deaths": 150, "assists": 150, "revives": 100, "damage": 60000, "combat": 60000,
           "support": 40000, "objective": 40000, "xp": 30000, "fans": 30000, "rs": 99999, "rs_delta": 5000}  # beyond this it is an OCR slip, not a score
 
-RANK = {"team": 3, "score": 2, "perf": 1, "rank": 0}  # rank 0: FINISHING POSITION (7/8) differs from the header's 6TH PLACE (seen twice); the header decides
+Page = collections.namedtuple("Page", "screen header name region full parse need trust")
+# the pages read, in screen order. region: the fast crop; full: the wider fallback (read live only); need: the numbers of a complete read;
+# trust: who wins a disagreement. The team card holds all 8 stats in one clean block and beat the scoreboard's misread (combat 7349 vs 7249)
+PAGES = {"team": Page("team", "End of Match", "team performance", MYCARD, CARDS, parse_team, {"kills", "deaths", "combat"}, 3),
+         "perf": Page("after", "After Match", "personal performance", TABREG["perf"], None, parse_perf, {"damage", "kills"}, 1),
+         "score": Page("after", "After Match", "scoreboard", MYROW, TABREG["score"], parse_score, {"kills", "deaths", "combat"}, 2),
+         "prog": Page("after", "After Match", "progression", TABREG["prog"], None, parse_prog, {"xp", "fans"}, 3)}
+RANK = {**{k: p.trust for k, p in PAGES.items()}, "rank": 0}  # rank 0: FINISHING POSITION (7/8) differs from the header's 6TH PLACE (seen twice); the header decides
 
 class Session:
-    """merge what each screen gave; commit when the after-match screens have been gone for 8 polls"""
-    def __init__(self): self.data, self.ts, self.gone, self.src, self.notes = {}, 0, 0, {}, []
+    """merge what each screen gave"""
+    def __init__(self): self.data, self.ts, self.src, self.notes = {}, 0, {}, []
     def add(self, d, src=""):
         """src ranks the screens: the team page (all 8 stats from one card) beats the scoreboard, which beats personal performance;
         a disagreement is kept in the note instead of silently picking one"""
@@ -237,17 +251,11 @@ class Session:
             if isinstance(v, int) and old is not None and old != v: self.notes.append(f"{src} {k} {v} vs {old}")
             if k not in self.src or RANK.get(src, 3) >= self.src[k] or (old == 0 and k != "rs_delta"):  # a 0 is often a dropped digit (parse_team fills unread rows with 0)
                 self.data[k] = v; self.src[k] = RANK.get(src, 3)
-        self.gone = 0
     def flush(self):
         if not self.data: return None
         out = dict(self.data, ts=self.ts, note="; ".join(dict.fromkeys(self.notes))[:200])
         self.data, self.src, self.notes = {}, {}, []
         return out
-    def miss(self):
-        if not self.data: return None
-        self.gone += 1
-        if self.gone < 8: return None  # the screen can be gone ~10 s while the after-match page loads
-        return self.flush()
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console flash when started from pythonw
 GAME = "Discovery-d.exe"  # THE FINALS' process name (seen in tasklist)
@@ -267,9 +275,9 @@ def game_running(name=GAME):
     return name.lower() in r.stdout.lower()
 
 def prune_runs(root, keep=5):
-    """picture folders pile up: keep the newest few"""
-    runs = sorted(d for d in os.listdir(root)) if os.path.isdir(root) else []
-    for d in runs[:-keep]: shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+    """picture folders (or pictures) pile up: keep the newest few"""
+    for d in (sorted(os.listdir(root)) if os.path.isdir(root) else [])[:-keep]:
+        p = os.path.join(root, d); shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
 
 APPID = "2073850"  # THE FINALS on Steam (appmanifest_2073850.acf)
 
@@ -304,12 +312,11 @@ class Ocr:
         self.p.stdin.write(line + "\n"); self.p.stdin.flush(); out = self.p.stdout.readline()
         if not out: raise OSError("OCR helper exited")  # EOF: a dead helper must not read as an empty screen
         return out.strip().lstrip("\ufeff")
-    def region(self, name, r, scale=2, settle=False):
+    def region(self, name, r, scale=2):
         x, y, w, h = (round(v * self.s) for v in r); path = ""
         if self.save:
             self.n += 1; path = os.path.join(self.save, f"{self.n:03d}_{time.strftime('%H%M%S')}_{name}.png")
-        got = json.loads(self.ask(f"r {x} {y} {w} {h} {scale} {int(settle)} {path}".strip()) or '{"s":false,"w":[]}')
-        words, self.settled = got["w"], got["s"]; self.last = words
+        words = self.last = json.loads(self.ask(f"r {x} {y} {w} {h} {scale} {path}".strip()) or "[]")
         if self.save: open(path[:-4] + ".json", "w", encoding="utf-8").write(json.dumps(words))
         return words
     def grab(self, key, r):
@@ -323,14 +330,16 @@ class Ocr:
         if self.save and got["s"]: open(path[:-4] + ".json", "w", encoding="utf-8").write(json.dumps(got["w"]))
         return got["w"]
     def drop(self, key): self.ask(f"d {key}")
+    def keep(self, key):
+        """save the newest kept frame of a page that keeps failing (newest 20), also in lean mode: the evidence for a fix"""
+        d = os.path.join(DATA, "failed"); os.makedirs(d, exist_ok=True); prune_runs(d, 19)
+        self.ask(f"k {key} {os.path.join(d, time.strftime('%Y%m%d_%H%M%S_') + key + '.png')}")
     def probe(self, tabs):
         """one round trip: which tab points are bright, and is the summary bar on screen (>= 10 of its 14 points)"""
         pts = list(tabs) + BARPTS
         cols = [tuple(int(v) for v in c.split(",")) for c in self.ask("c " + " ".join(f"{round(x * self.s)} {round(y * self.s)}" for x, y in pts)).split()]
         n = len(tabs); self.banner = banner(cols[n:])
         return tuple(sum(c) / 3 > 120 for c in cols[:n]), sum(bar_pixel(*c) for c in cols[n:]) >= 10
-    def lit(self, pt):  # tab highlight: bright pixel on a dark bar
-        return int(self.ask(f"p {round(pt[0] * self.s)} {round(pt[1] * self.s)}") or 0) > 120
 
 TABPTS = (TEAMTAB, (497, 138)) + tuple(TABS.values())
 BARPTS = [(x, y) for y in (8, 56) for x in (150, 400, 700, 1000, 1300, 1600, 1850)]  # the dark top bar of every summary and after-match screen
@@ -339,64 +348,123 @@ def bar_pixel(r, g, b):
     """that bar is one flat dark purple (measured on 6 screens: 14 of 14 points); the menu and two gameplay frames matched 0 to 2 of 14"""
     return 20 <= g <= 27 and 26 <= b <= 33 and 24 <= r <= 45
 
-STEPS = [("team", "End of Match", "team performance"), ("perf", "After Match", "personal performance"),
-         ("score", "After Match", "scoreboard"), ("prog", "After Match", "progression")]
-NEED = {"team", "perf", "score", "prog"}
-LAST = {"perf": "damage", "prog": "fans"}  # the block each page draws last; a read without it is taken again
-# fast reads: my card is the middle one and my scoreboard row the top one; the full regions are the fallback
-MYCARD = (810, 195, 300, 730)
-RANKBOX = (200, 600, 1500, 460)  # ranked "Rank Score Update" block at the bottom of the Tournament Result tab
-PODIUM = (760, 640, 400, 160)  # "2ND" under the podium character
-MYROW = (350, 222, 1400, 58)
-TABBAR = (100, 90, 800, 60)       # tab names; found by label because other modes have different tabs in other places
-WANT = {"team": ("team",), "after": ("perf", "score", "prog")}  # the tabs we read on each page
-TABKEY = (("TOURN", "result"), ("ROUND", "round"), ("STANDOUT", "standout"), ("TEAM", "team"), ("PERS", "perf"), ("MATCH", "summary"), ("SCORE", "score"), ("PROG", "prog"))
+class Match(Session):
+    """the summary being read now: merged numbers (Session) plus the reading progress. A new one replaces it when the screen is left,
+    so nothing of one match can leak into the next"""
+    def __init__(self):
+        super().__init__()
+        self.st, self.gone_steps, self.fail, self.retry_at = set(), set(), {}, {}  # st: pages read ("hdr", "rank" and the PAGES keys)
+        self.kind = self.bar = self.bar_kind = self.rank_last = self.round = None  # bar: {tab: (x, y)} read from the tab labels of this page
+        self.saved = self.ranked = self.tourney = self.final = self.wait_ui = False
+        self.gap = self.hdr_try = 0
+        self.acc, self.t_first, self.nsnap, self.unread, self.prev, self.t_snap = {}, {}, {}, {}, {}, {}  # per page: the capture-then-read state
 
 class Run:
     """one watching session: screen detection (cheap pixel probes first, OCR only on a change), reads, saving, status box"""
     def __init__(self, o, player, log, ui):
-        self.o, self.player, self.log, self.ui = o, player, log, ui
-        self.s, self.st, self.kind, self.pat, self.t_strip, self.saved, self.gone_at = Session(), set(), None, None, 0, False, None
-        self.linger, self.gate, self.wait, self.idle_n, self.t_full, self.idle, self.fg_seen = 0, True, .25, 0, 0, False, False
-        self.partial, self.hdr_try, self.t_hdr = {}, 0, 0
-        self.acc, self.t_first, self.nsnap, self.unread, self.prev, self.t_snap = {}, {}, {}, {}, {}, {}
-        self.ranked, self.rank_last, self.round, self.tourney, self.final, self.gap, self.wait_ui = False, None, None, False, False, 0, False
-        self.fail, self.retry_at, self.place_read, self.bar, self.bar_kind, self.t_bar, self.gone_steps, self.t_podium = {}, {}, False, None, None, 0, set(), 0
-        self.lit_now, self.probed, self.down, self.restarted = set(), set(), False, False
+        self.o, self.player, self.log, self.ui, self.m = o, player, log, ui, Match()
+        self.pat, self.t_strip, self.gone_at, self.linger, self.t_bar = None, 0, None, 0, 0
+        self.gate, self.wait, self.idle_n, self.t_full, self.idle, self.fg_seen = True, .25, 0, 0, False, False
+        self.lit_now, self.down, self.restarted = set(), False, False
         self.pre, self.t_pre, self.t_load, self.sleep_until = None, 0, 0, 0  # pre: map/mode from the loading screen; reset() keeps it
 
+    def reset(self):
+        for k in self.m.t_first: self.o.drop(k)
+        self.m = Match()
+
     def steps(self, cur=None):
-        return tuple("active" if k == cur else "done" if k in self.st else "skip" if self.fail.get(k) or k in self.gone_steps else "todo" for k, _, _ in STEPS)
+        m = self.m
+        return tuple("active" if k == cur else "done" if k in m.st else "skip" if m.fail.get(k) or k in m.gone_steps else "todo" for k in PAGES)
 
-    def tab_points(self):
-        """where each tab of this page sits, read from its label: {key: (x, y)} in 1920 px, probed just below the text"""
-        o = self.o; pts = {}
-        for w in sorted(o.region("tabbar", TABBAR, 2), key=lambda w: w["x"]):
-            key = next((k for p, k in TABKEY if w["t"].upper().startswith(p)), None)
-            if key and key not in pts: pts[key] = (w["x"] * 1920, 138)
-        return pts
-
-    def bar_missing(self):
-        return self.bar_kind != self.kind or any(k not in self.bar for k in WANT[self.kind])
-
-    def lit_tab(self, keys):
-        for k in keys:
-            if k in (self.bar or {}) and (k in self.lit_now if k in self.probed else self.o.lit(self.bar[k])): return k
+    def due(self, name): return time.time() >= self.m.retry_at.get(name, 0)
 
     def failed(self, name):
         """a read gave nothing: retry quickly three times, then every 3 s for as long as the screen is open (chat, overlay, toast)"""
-        self.fail[name] = n = self.fail.get(name, 0) + 1
-        self.retry_at[name] = time.time() + (0 if n < 3 else 3 if n < 10 else 10)
+        self.m.fail[name] = n = self.m.fail.get(name, 0) + 1
+        self.m.retry_at[name] = time.time() + (0 if n < 3 else 3 if n < 10 else 10)
         return n
 
-    def reset(self):
-        self.saved = False; self.st.clear(); self.fail.clear(); self.retry_at.clear(); self.gone_steps.clear()
-        self.place_read, self.bar, self.bar_kind, self.kind = False, None, None, None
-        self.rank_last, self.round, self.tourney, self.final, self.gap, self.wait_ui = None, None, False, False, 0, False
-        self.partial, self.hdr_try = {}, 0
-        for k in list(self.t_first): self.o.drop(k)
-        self.acc, self.t_first, self.nsnap, self.unread, self.prev, self.t_snap = {}, {}, {}, {}, {}, {}
-        if self.ranked: self.ranked, self.o.save = False, self.save0
+    # ---- stage 1: look (pixels only) ----
+    def step(self):
+        """one loop (~0.3 s): -> a match to save, or None"""
+        if time.time() < self.sleep_until:  # a match is being played: no screen checks at all
+            self.wait = min(5.0, self.sleep_until - time.time()); return None
+        keys = list(self.m.bar or ())  # this page's tab points ride along in the same grab: no extra round trip per tab
+        flags, bar = self.o.probe(list(TABPTS) + [self.m.bar[k] for k in keys])
+        probes, self.lit_now = flags[:len(TABPTS)], {k for k, f in zip(keys, flags[len(TABPTS):]) if f}
+        lit, now = any(probes), time.time()
+        if self.o.banner and not bar and now - self.t_load > 3:  # one OCR at most every 3 s, for a sky that looks like a banner
+            self.t_load = now; got = parse_loading(self.o.region("loading", LOADREG, 2))
+            if got: return self.loading(got, now)
+        if self.gate and self.is_idle(bar, now): return None
+        # stage 2: which screen (header OCR, only on a change)
+        if (probes, bar) != self.pat or ((not lit or self.m.kind is None) and now - self.t_strip > 2) or (self.m.kind == "after" and "hdr" not in self.m.st and now - self.t_strip > 1.5):
+            stop, out = self.header(probes, bar, lit, now)
+            if stop: return out
+        # stage 3: read the pages (capture first, read afterwards)
+        m = self.m
+        if m.kind == "after" and "team" not in m.st: m.gone_steps.add("team")  # the team page is over once this one shows
+        shown = self.shown_tab(probes)
+        for k in PAGES:
+            if self.scan(k, k == shown, now): return self.done_check()
+        if m.kind is None: return None
+        if self.gone_at: m.gap = now - self.gone_at  # how long the screen was away (loading screen, next match)
+        self.gone_at, m.wait_ui = None, False
+        if m.saved: return None
+        self.read_tabs(now)
+        if m.kind == "team": self.team_page(probes); return None
+        return self.done_check() if m.bar_kind == "after" else None  # tab names not read yet: wait
+
+    def is_idle(self, bar, now):
+        """no match screen and nothing pending (gameplay, loading, queue, menu): look again later, with growing gaps (0.5 s to 2 s; 4 s while another
+        window is in front). A full header read every 10 s stays as a safety net in case the bar ever changes colour."""
+        m = self.m
+        if bar or any(m.unread.values()) or m.kind is not None or m.saved or m.data or m.st or m.tourney:
+            if self.idle: self.idle = False; self.log("watching closely")
+            self.idle_n, self.wait = 0, (.12 if bar and not m.saved else .25)  # summary open: the player may skip a page within a second
+            return False
+        if now - self.t_full > 10: self.t_full = now; return False  # the safety-net read
+        self.gone_at = None  # a safety-net read with nothing pending must not leave a 'screen gone' timer running
+        if not self.idle: self.idle = True; self.log("no match screen: checking lightly")
+        self.idle_n += 1; self.wait = min(2.0, .5 * 1.5 ** self.idle_n)
+        front = game_in_front()
+        self.fg_seen = self.fg_seen or bool(front)
+        if self.fg_seen and front is False: self.wait = 4.0
+        return True
+
+    # ---- stage 2: the header strip decides the screen ----
+    def header(self, probes, bar, lit, now):
+        """-> (stop, result): stop ends this loop with result (a match or None)"""
+        m = self.m
+        self.pat, self.t_strip = (probes, bar), now  # the summary bar appearing is a change too: read the header at once, not up to 2 s later
+        words = self.o.region("strip", STRIP, 2); kind, d = parse_strip(words)
+        if kind != m.kind: self.log(f"screen: {kind or 'none'}", {k: v for k, v in d.items() if k in ("result", "mode", "map")})
+        m.kind = kind
+        if kind == "after":
+            if not m.saved and "hdr" not in m.st:  # after saving, the same screen must not start a second match
+                if not (d.get("map") and d.get("mode")) and m.hdr_try < 3:  # real: "RANKED CASHOUT /" with SEOUL lost on every full-strip read
+                    m.hdr_try += 1; d.update(self.header_retry(words, d))
+                known = lambda k: m.data.get(k) in (MODES if k == "mode" else MAPS)
+                m.add({k: v for k, v in d.items() if not (k in ("mode", "map") and known(k))})  # a known name is not overwritten by a later garbled read
+            if "hdr" not in m.st and m.data.get("map") and m.data.get("mode"): m.st.add("hdr")
+        elif kind == "team":
+            rnd = parse_round(words)
+            if rnd: m.round, m.tourney = rnd, True
+            if d.get("place") or d.get("result"): m.final = True  # "6TH PLACE IN THE TOURNAMENT" / WINNERS: the last summary
+            if "hdr" in m.st or m.saved or ("team" in m.st and m.gap > 20 and not m.tourney):  # a new podium while the old summary is open: that match is over
+                out = None if m.saved else m.flush()
+                self.reset(); self.m.kind = "team"; self.m.add(d)
+                if out: return True, out
+            else: m.add(d)
+        elif is_menu(words):  # main menu: the match is over, whatever is still open is saved now
+            return True, self.finish()
+        elif not lit:
+            if not self.gone_at and self.open_tournament(): self.ui(None)  # between rounds: nothing to show
+            elif "team" in m.st and "hdr" not in m.st and not m.wait_ui and not m.saved:  # the loading screen before the after-match report
+                m.wait_ui = True; self.say("perf", "Loading · waiting for the after-match report", "info", "This can take a minute or more")
+            self.gone_at = self.gone_at or now
+            if now - self.gone_at > self.gone_limit(): return True, self.finish(timeout=True)
+        return False, None
 
     def header_retry(self, words, d):
         """the header's first or last word (mode / map) is often dropped at the first read; look again at a tight crop of just that part, enlarged"""
@@ -416,58 +484,143 @@ class Run:
             if closest(text, MODES) in MODES: out["mode"] = closest(text, MODES)
         return out
 
-    def is_idle(self, bar, lit, now):
-        """no match screen and nothing pending (gameplay, loading, queue, menu): look again later, with growing gaps (0.5 s to 2 s; 4 s while another
-        window is in front). A full header read every 10 s stays as a safety net in case the bar ever changes colour."""
-        pending = bar or any(self.unread.values()) or self.kind is not None or self.saved or self.s.data or self.st or self.tourney
-        if pending:
-            if self.idle: self.idle = False; self.log("watching closely")
-            self.idle_n, self.wait = 0, (.12 if bar and not self.saved else .25)  # summary open: the player may skip a page within a second
-            return False
-        if now - self.t_full > 10: self.t_full = now; return False  # the safety-net read
-        self.gone_at = None  # a safety-net read with nothing pending must not leave a 'screen gone' timer running
-        if not self.idle: self.idle = True; self.log("no match screen: checking lightly")
-        self.idle_n += 1; self.wait = min(2.0, .5 * 1.5 ** self.idle_n)
-        front = game_in_front()
-        self.fg_seen = self.fg_seen or bool(front)
-        if self.fg_seen and front is False: self.wait = 4.0
-        return True
-
     def gone_limit(self):
         """how long 'no summary screen' may last before the match is closed: the team page and the after-match page are one summary,
         with a loading gap between them (Quick Cash took longer than 6 s), so wait long until the after-match page has been seen"""
+        m = self.m
         if self.open_tournament(): return 1500  # rounds are played between the summaries, the tournament is one match
-        if "hdr" in self.st or "team" in self.gone_steps: return 15  # inside the after-match pages: skipping between tabs and loading can blank the strip for a while
-        return 300 if self.st & {"team", "rank_result"} or self.final else 45  # team page read: a loading screen of variable length (minutes) comes before the after-match report
+        if "hdr" in m.st or "team" in m.gone_steps: return 15  # inside the after-match pages: skipping between tabs and loading can blank the strip for a while
+        return 300 if m.st & {"team", "rank"} or m.final else 45  # team page read: a loading screen of variable length (minutes) comes before the after-match report
 
     def open_tournament(self):
         """a multi-round tournament (header 'ROUND 2/3') whose final summary has not been seen: later round summaries belong to the same match"""
-        return self.tourney and not self.saved and not self.final and "hdr" not in self.st and "rs_delta" not in self.s.data
+        m = self.m
+        return m.tourney and not m.saved and not m.final and "hdr" not in m.st and "rs_delta" not in m.data
 
-    def start_ranked(self):
-        """a ranked match: keep every picture and read the whole screen on each tab, so the first real example can teach us the layout"""
-        self.ranked, self.save0 = True, self.o.save
-        d = os.path.join(DATA, "ranked_samples", time.strftime("%Y%m%d_%H%M%S")); prune_runs(os.path.dirname(d), 10); os.makedirs(d)
-        self.o.save = d; self.log("ranked match: keeping pictures in " + d)
+    # ---- stage 3: the pages ----
+    def shown_tab(self, probes):
+        """the page tab being shown now, from the tab labels once read, else from the usual tab positions"""
+        m = self.m
+        if m.kind == "team": return "team" if (("team" in self.lit_now) if (m.bar_kind == "team" and "team" in m.bar) else (probes[0] and probes[1])) else None
+        if m.kind != "after": return None
+        if m.bar_kind == "after": return next((k for k in ("perf", "score", "prog") if k in self.lit_now), None)
+        return next((k for k, f in zip(("perf", "summary", "score", "prog"), probes[2:6]) if f and k != "summary"), None)
 
-    def rank_read(self, tab):
-        if not self.ranked or f"rank_{tab}" in self.st or not self.due(f"rank_{tab}"): return
-        if self.rank_last is None: self.say("team", "Reading Rank Score update…", sub="Ranked · Tournament Result")
-        words = self.o.region(f"rank_{tab}", RANKBOX, 2, True)
-        got = parse_rank(words) if self.o.settled else {}
-        sure = got.pop("sure", False) or ("rs_delta" in got and got["rs_delta"] == self.rank_last)  # no signed total on some layouts: two equal reads
-        self.rank_last = got.get("rs_delta")
-        if "rs_delta" in got: self.s.add(dict(got, mode="Ranked Cashout"), "rank"); self.log(f"rank on {tab}", got); self.say("team", f"Rank Score {got['rs_delta']:+d}" + (f" · now {got['rs']:,}" if got.get("rs") else ""), "ok" if got["rs_delta"] >= 0 else "err", sub="Next: team performance")
-        if sure: self.st.add(f"rank_{tab}")
-        else: self.retry_at[f"rank_{tab}"] = time.time() + 1.5  # counting up, or only the row sum was read: look again for the signed total
+    def read_tabs(self, now):
+        """tab names -> positions, once per page; again every 0.3 s while a tab we read is missing (a label OCR dropped, seen in real runs)"""
+        m = self.m
+        missing = lambda: m.bar_kind != m.kind or any(k not in m.bar for k, p in PAGES.items() if p.screen == m.kind)
+        if not missing() or (self.t_bar and now - self.t_bar <= .3): return
+        pts = {}
+        for w in sorted(self.o.region("tabbar", TABBAR, 2), key=lambda w: w["x"]):
+            key = next((k for p, k in TABKEY if w["t"].upper().startswith(p)), None)
+            if key and key not in pts: pts[key] = (w["x"] * 1920, 138)  # probed just below the label
+        if m.bar_kind == m.kind: pts = {**pts, **m.bar}  # same page: keep the labels found before
+        if pts and pts != m.bar:
+            m.bar, m.bar_kind = pts, m.kind; self.log("tabs", {k: round(v[0]) for k, v in pts.items()})
+            if {"team", "result"} & set(pts): m.final = True  # round summaries have only Standout + Round Results
+            if "result" in pts and not m.ranked: m.ranked = True; self.log("ranked match")  # a Tournament Result tab only exists in ranked
+        self.t_bar = now if missing() else 0
 
-    def due(self, name): return time.time() >= self.retry_at.get(name, 0)
+    def team_page(self, probes):
+        m = self.m
+        if m.tourney and not m.final and m.bar_kind == "team" and "round" in m.bar and not ({"team", "result"} & set(m.bar)):
+            r_, n_ = m.round or (0, 0)  # a round summary (Standout + Round Results only): the match goes on, nothing to read here
+            self.ui(f"Round {r_} of {n_} done", "Tournament continues", "Tracking the whole tournament as one match", "info", (), 6); return
+        if m.ranked and m.bar_kind == "team" and "result" in self.lit_now: self.rank_read()
+        if "team" not in m.st and self.shown_tab(probes) != "team": self.say("team", "Podium · waiting for the team performance tab", sub="")
+
+    def rank_read(self):
+        """ranked Tournament Result tab: the Rank Score block counts up, so a value counts once two reads 1.5 s apart agree"""
+        m = self.m
+        if "rank" in m.st or not self.due("rank"): return
+        if m.rank_last is None: self.say("team", "Reading Rank Score update…", sub="Ranked · Tournament Result")
+        got = parse_rank(self.o.region("rank", RANKBOX, 2))
+        sure = "rs_delta" in got and got["rs_delta"] == m.rank_last
+        m.rank_last = got.get("rs_delta")
+        if "rs_delta" in got:
+            m.add(dict(got, mode="Ranked Cashout"), "rank"); self.log("rank", got)
+            self.say("team", f"Rank Score {got['rs_delta']:+d}" + (f" · now {got['rs']:,}" if got.get("rs") else ""), "ok" if got["rs_delta"] >= 0 else "err", sub="Next: team performance")
+        if sure: m.st.add("rank")
+        else: m.retry_at["rank"] = time.time() + 1.5
+
+    def scan(self, tab, lit, now):
+        """capture first, read afterwards: while the tab is open a frame of its region is kept every 0.3 s (~10 ms); the slow OCR then reads the newest
+        kept frame, also after the page was skipped. A page counts as read when its required numbers are all present (complete) and either two reads
+        agree, the frame is >= 0.6 s after the tab lit (fade-in over), or the tab was left. Returns True when it spent time on an OCR read."""
+        m, p, o = self.m, PAGES[tab], self.o
+        if tab in m.st or m.saved: return False  # after the save nothing may start a second match
+        if lit and now - m.t_snap.get(tab, 0) >= .3 and m.nsnap.get(tab, 0) < 60:
+            o.grab(tab, p.region); m.t_snap[tab] = now; m.nsnap[tab] = m.nsnap.get(tab, 0) + 1; m.unread[tab] = True
+            if tab not in m.t_first: m.t_first[tab] = now; self.say(tab, f"Scanning {p.name}…")
+        if m.unread.get(tab) and self.due(tab):
+            t0 = time.time(); words = o.read_frame(tab, 2); m.unread[tab] = False
+            got = p.parse(words, self.player) if o.settled else {}
+            if not got and p.full and lit: got = p.parse(o.region(tab + "_full", p.full, 2), self.player) or {}  # the wider region, live: only while the page is still open
+            self.log(f"{tab} {int((time.time() - t0) * 1000)} ms", got)
+            acc = m.acc.setdefault(tab, {}); acc.update(got)
+            vals = tuple(acc.get(k) for k in sorted(p.need))
+            complete = None not in vals
+            if complete and (vals == m.prev.get(tab) or m.t_snap[tab] - m.t_first[tab] >= .6 or not lit): return self.finish_scan(tab, False) or True
+            m.prev[tab] = vals if complete else None
+            if got: m.fail.pop(tab, None)
+            elif self.failed(tab) == 3 and not o.save: o.keep(tab)  # keeps failing: keep that picture so the cause can be seen later
+            return True
+        if not lit and tab in m.t_first and not m.unread.get(tab) and m.acc.get(tab):
+            return self.finish_scan(tab, True) or True  # left the page and every kept frame is read: take what there is
+        return False
+
+    def finish_scan(self, tab, partial):
+        m = self.m; acc = m.acc.pop(tab, {}); m.add(acc, tab); m.st.add(tab); m.fail.pop(tab, None); self.o.drop(tab)
+        m.t_first.pop(tab, None); m.unread.pop(tab, None)
+        if partial and not PAGES[tab].need <= set(acc): self.log(f"{tab} left before complete", acc)
+        if tab == "team": self.say("team", f"Scanned · {acc.get('kills', 0)} elims · {acc.get('assists', 0)} assists · {acc.get('deaths', 0)} deaths", "ok")
+        else: self.say(tab, "Scanned · " + " · ".join(f"{v:,} {k}" for k, v in list(acc.items())[:3]), "ok" if not partial else "warn")
+
+    # ---- stage 4: close the match ----
+    def done_check(self):  # everything read: save now, the user need not wait for the menu
+        m = self.m
+        ready = set(PAGES) - m.gone_steps <= m.st and ("hdr" in m.st or m.hdr_try >= 3)
+        return self.finish() if ready and m.kind == "after" else None
+
+    def loading(self, got, now):
+        """a match is loading: the summary still open (if any) is over, its map and mode are kept as a fallback, and checking sleeps"""
+        self.log("loading screen", got)
+        out = None
+        if not self.open_tournament(): out = self.finish(); self.reset()  # a tournament's later rounds belong to the same match
+        self.pre, self.t_pre = got, now
+        if self.gate: self.sleep_until = now + SLEEP; self.ui(None)
+        return out
+
+    def finish(self, timeout=False):
+        m = self.m
+        for k in PAGES:  # pictures kept but not read yet (page skipped): read them before the match is closed
+            for _ in range(3):
+                if m.unread.get(k) and k not in m.st and not m.saved: self.scan(k, False, time.time())
+        out = m.flush()
+        if out and self.pre and self.t_pre <= out["ts"] < self.t_pre + 3600:  # shortcut: an hour bounds a stale loading screen (a missed summary); a tournament fits
+            out.update({k: v for k, v in self.pre.items() if v and not out.get(k)}); self.pre = None  # the after-match header decides, the loading screen fills gaps
+        if out: m.saved = True; return out
+        if timeout: self.gone_at = None
+        if m.saved: self.ui("", "", "", "hide", (), 3); self.linger = time.time() + 4  # left the summary: the saved message goes in 3 s
+        elif time.time() > self.linger: self.ui(None)  # left with nothing to save: the box must not linger
+        self.reset()  # screen left: ready for the next match
+        return None
+
+    # ---- status box ----
+    def say(self, cur, line, kind="info", sub=None):
+        m, keys = self.m, list(PAGES)
+        rest = [p.name for k, p in PAGES.items() if k not in m.st and k != cur and k not in m.gone_steps]
+        sub = sub if sub is not None else (f"Next: {rest[0]}" if rest else "Next: leave the summary to save")
+        if m.ranked:  # ranked phase: say so, and keep the rank score change in view
+            sub = " · ".join(x for x in (f"RS {m.rank_last:+d}" if m.rank_last is not None else "", sub) if x)
+        self.ui(f"{'Ranked · ' if m.ranked else ''}{PAGES[cur].header} ({keys.index(cur) + 1} of {len(keys)})", line, sub, kind, self.steps(cur))
 
     def dot_state(self):
         """the corner dot: dead = OCR helper down, warn = a page keeps failing, watch = a summary is up or a match is open, idle = light checking"""
         if self.down: return "dead"
-        if any(n >= 3 for n in self.fail.values()): return "warn"
-        return "watch" if self.kind is not None or self.s.data else "idle"
+        if any(n >= 3 for n in self.m.fail.values()): return "warn"
+        return "watch" if self.m.kind is not None or self.m.data else "idle"
 
     def on_error(self, e):
         """a capture failed; if the OCR helper died, start it again once (the dot is red while it is down)"""
@@ -479,184 +632,12 @@ class Run:
         try: self.o.start(); self.down = False; self.log("OCR helper restarted")
         except (OSError, ValueError) as e2: self.log("OCR helper restart failed: " + type(e2).__name__)
 
-    def say(self, cur, line, kind="info", sub=None):
-        i = next(n for n, (k, _, _) in enumerate(STEPS) if k == cur)
-        rest = [t for k, _, t in STEPS if k not in self.st and k != cur and k not in self.gone_steps]
-        sub = sub if sub is not None else (f"Next: {rest[0]}" if rest else "Next: leave the summary to save")
-        if self.ranked:  # ranked phase: say so, and keep the rank score change in view
-            sub = " · ".join(x for x in (f"RS {self.rank_last:+d}" if self.rank_last is not None else "", sub) if x)
-        self.ui(f"{'Ranked · ' if self.ranked else ''}{STEPS[i][1]} ({i + 1} of 4)", line, sub, kind, self.steps(cur))
-
-    def read(self, name, region, parse, scale=2, fallback=None):
-        """settled read of one screen, with the wider region when the fast one gives nothing; retried on later loops"""
-        o = self.o; t = time.time()
-        words = o.region(name, region, scale, True)
-        if not o.settled: return None
-        got = parse(words)
-        if not got and fallback: got = parse(o.region(name + "_full", fallback, scale, True))
-        self.log(f"{name} {int((time.time() - t) * 1000)} ms", got)
-        return got
-
-    def step(self):
-        """one loop (~0.3 s): -> a match to save, or None"""
-        o, s, st = self.o, self.s, self.st
-        if time.time() < self.sleep_until:  # a match is being played: no screen checks at all
-            self.wait = min(5.0, self.sleep_until - time.time()); return None
-        keys = list(self.bar or ())  # this page's tab points ride along in the same grab: no extra round trip per tab
-        flags, bar = o.probe(list(TABPTS) + [self.bar[k] for k in keys])
-        probes, self.probed, self.lit_now = flags[:len(TABPTS)], set(keys), {k for k, f in zip(keys, flags[len(TABPTS):]) if f}
-        lit = any(probes)
-        now = time.time()
-        if o.banner and not bar and now - self.t_load > 3:  # one OCR at most every 3 s, for a sky that looks like a banner
-            self.t_load = now; got = parse_loading(o.region("loading", LOADREG, 2))
-            if got: return self.loading(got, now)
-        if self.gate and self.is_idle(bar, lit, now): return None
-        # an unrecognised header is looked at again even while tabs are lit (a garbled first read must not stall the whole page)
-        if (probes, bar) != self.pat or ((not lit or self.kind is None) and now - self.t_strip > 2) or (self.kind == "after" and "hdr" not in st and now - self.t_strip > 1.5):
-            self.pat, self.t_strip = (probes, bar), now  # the summary bar appearing is a change too: read the header at once, not up to 2 s later
-            words = o.region("strip", STRIP, 2); kind, d = parse_strip(words)
-            if kind != self.kind: self.log(f"screen: {kind or 'none'}", {k: v for k, v in d.items() if k in ("result", "mode", "map")})
-            self.kind = kind
-            if kind == "after":
-                if not self.saved and "hdr" not in st:  # after saving, the same screen must not start a second match
-                    if not (d.get("map") and d.get("mode")) and self.hdr_try < 3:  # real: "RANKED CASHOUT /" with SEOUL lost on every full-strip read
-                        self.hdr_try += 1; d.update(self.header_retry(words, d))
-                    known = lambda k: s.data.get(k) in (MODES if k == "mode" else MAPS)
-                    s.add({k: v for k, v in d.items() if not (k in ("mode", "map") and known(k))})  # a known name is not overwritten by a later garbled read
-                if "hdr" not in st and s.data.get("map") and s.data.get("mode"): st.add("hdr")
-            elif kind == "team":
-                rnd = parse_round(words)
-                if rnd: self.round, self.tourney = rnd, True
-                if d.get("place") or d.get("result"): self.final = True  # "6TH PLACE IN THE TOURNAMENT" / WINNERS: the last summary
-                if "hdr" in st or self.saved or ("team" in st and self.gap > 20 and not self.tourney):  # a new podium while the old summary is open: that match is over
-                    m = None if self.saved else s.flush()
-                    self.reset(); self.kind = "team"; s.add(d)
-                    if m: return m
-                else: s.add(d)
-            elif is_menu(words):  # main menu: the match is over, whatever is still open is saved now
-                return self.finish()
-            elif not lit:
-                if not self.gone_at and self.open_tournament(): self.ui(None)  # between rounds: nothing to show
-                elif "team" in st and "hdr" not in st and not self.wait_ui and not self.saved:  # the loading screen before the after-match report
-                    self.wait_ui = True; self.say("perf", "Loading · waiting for the after-match report", "info", "This can take a minute or more")
-                self.gone_at = self.gone_at or now
-                if now - self.gone_at > self.gone_limit(): return self.finish(timeout=True)
-        if self.kind == "after" and "team" not in st: self.gone_steps.add("team")  # the team page is over once this one shows
-        lit_scan = None  # the tab being shown now; frames of tabs already left are still read
-        if self.kind == "team": lit_scan = "team" if (("team" in self.lit_now) if (self.bar_kind == "team" and self.bar and "team" in self.bar) else (probes[0] and probes[1])) else None
-        elif self.kind == "after":
-            if self.bar_kind == "after": lit_scan = next((k for k in ("perf", "score", "prog") if k in self.lit_now), None)
-            else: lit_scan = next((k for k, f in zip(("perf", "summary", "score", "prog"), probes[2:6]) if f and k != "summary"), None)  # labels not read yet: the usual tab positions
-        for k in ("team", "perf", "score", "prog"):
-            if self.scan(k, k == lit_scan, now): return self.done_check()
-        if self.kind is None: return None
-        if self.gone_at: self.gap = now - self.gone_at  # how long the screen was away (loading screen, next match)
-        self.gone_at, self.wait_ui = None, False
-        if self.saved: return None
-        if self.kind == "after": self.gone_steps.add("team") if "team" not in st else None  # the team page is over once this one shows
-        # tab names -> positions, once per page; again each second while a tab we read is missing (a label OCR dropped, seen in real runs)
-        if self.bar_missing() and (self.t_bar == 0 or now - self.t_bar > .3):
-            pts = self.tab_points()
-            if self.bar_kind == self.kind: pts = {**pts, **self.bar}  # same page: keep the labels found before
-            if pts and pts != self.bar:
-                self.bar, self.bar_kind = pts, self.kind; self.log("tabs", {k: round(v[0]) for k, v in pts.items()})
-                if {"team", "result"} & set(pts): self.final = True  # round summaries have only Standout + Round Results
-                if "result" in pts and not self.ranked: self.start_ranked()  # a Tournament Result tab only exists in ranked
-            self.t_bar = now if self.bar_missing() else 0
-        if self.kind == "team" and self.tourney and not self.final and self.bar_kind == "team" and "round" in self.bar and not ({"team", "result"} & set(self.bar)):
-            r_, n_ = self.round or (0, 0)  # a round summary (Standout + Round Results only): the match goes on, nothing to read here
-            self.ui(f"Round {r_} of {n_} done", "Tournament continues", "Tracking the whole tournament as one match", "info", (), 6)
-            return None
-        if self.kind == "team":
-            team_open = self.lit_tab(("team",)) if self.bar_kind == "team" and "team" in self.bar else (probes[0] and probes[1])
-            if self.ranked and self.bar_kind == "team" and self.lit_tab(("result",)): self.rank_read("result")
-            if not team_open:
-                if not self.place_read and now - self.t_podium > 1.5:  # podium: "2ND" in the middle of the screen
-                    self.t_podium = now; w = o.region("podium", PODIUM, 2)  # no settle: the characters there keep moving; the word regex is strict
-                    p = next((int(m[1]) for x in w if (m := re.fullmatch(r"(\d)(?:ST|ND|RD|TH)", x["t"].upper()))), None)
-                    if p: s.add({"place": p}); self.place_read = True; self.log("placement", {"place": p})
-                if "team" not in st: self.say("team", "Podium · waiting for the team performance tab", sub="")
-                return None
-            return None
-        if self.bar_kind != "after": return None  # tab names not read yet
-        return self.done_check()
-
-    SCAN_REQ = {"team": {"kills", "deaths", "combat"}, "perf": {"damage", "kills"}, "score": {"kills", "deaths", "combat"}, "prog": {"xp", "fans"}}
-
-    def spec(self, tab):
-        return {"team": (MYCARD, lambda w: parse_team(w, self.player), CARDS), "perf": (TABREG["perf"], parse_perf, None),
-                "score": (MYROW, lambda w: parse_score(w, self.player), TABREG["score"]), "prog": (TABREG["prog"], parse_prog, None)}[tab]
-
-    def scan(self, tab, lit, now):
-        """capture first, read afterwards: while the tab is open a frame of its region is kept every 0.3 s (~10 ms); the slow OCR then reads the newest
-        kept frame, also after the page was skipped. A page counts as read when its required numbers are all present (complete) and either two reads
-        agree, the frame is >= 0.6 s after the tab lit (fade-in over), or the tab was left. Returns True when it spent time on an OCR read."""
-        if tab in self.st or self.saved: return False  # after the save nothing may start a second match
-        region, parse, fb = self.spec(tab); o = self.o
-        if lit and now - self.t_snap.get(tab, 0) >= .3 and self.nsnap.get(tab, 0) < 60:
-            o.grab(tab, region); self.t_snap[tab] = now; self.nsnap[tab] = self.nsnap.get(tab, 0) + 1; self.unread[tab] = True
-            if tab not in self.t_first:
-                self.t_first[tab] = now; self.say(tab, f"Scanning {dict((k, t) for k, _, t in STEPS)[tab]}…")
-        if self.unread.get(tab) and self.due(tab):
-            t0 = time.time(); words = o.read_frame(tab, 2); self.unread[tab] = False
-            got = parse(words) if o.settled else {}
-            if not got and fb and lit: got = parse(o.region(tab + "_full", fb, 2)) or {}  # the wider region, live: only while the page is still open
-            self.log(f"{tab} {int((time.time() - t0) * 1000)} ms", got)
-            acc = self.acc.setdefault(tab, {}); acc.update(got)
-            req = self.SCAN_REQ[tab]; vals = tuple(acc.get(k) for k in sorted(req))
-            complete = req <= set(acc) and None not in vals
-            ok = complete and (vals == self.prev.get(tab) or self.t_snap[tab] - self.t_first[tab] >= .6 or not lit)
-            self.prev[tab] = vals if complete else None
-            if ok: return self.finish_scan(tab, False) or True
-            if not got: self.failed(tab)
-            else: self.fail.pop(tab, None)
-            return True
-        if not lit and tab in self.t_first and not self.unread.get(tab) and self.acc.get(tab):
-            return self.finish_scan(tab, True) or True  # left the page and every kept frame is read: take what there is
-        return False
-
-    def finish_scan(self, tab, partial):
-        acc = self.acc.pop(tab, {}); self.s.add(acc, tab); self.st.add(tab); self.fail.pop(tab, None); self.o.drop(tab)
-        self.t_first.pop(tab, None); self.unread.pop(tab, None)
-        if partial and not self.SCAN_REQ[tab] <= set(acc): self.log(f"{tab} left before complete", acc)
-        if tab == "team": self.say("team", f"Scanned · {acc.get('kills', 0)} elims · {acc.get('assists', 0)} assists · {acc.get('deaths', 0)} deaths", "ok")
-        else: self.say(tab, "Scanned · " + " · ".join(f"{v:,} {k}" for k, v in list(acc.items())[:3]), "ok" if not partial else "warn")
-
-    def done_check(self):  # everything read: save now, the user need not wait for the menu
-        ready = NEED - self.gone_steps <= self.st and ("hdr" in self.st or self.hdr_try >= 3)
-        return self.finish() if ready and self.kind == "after" else None
-
-    def loading(self, got, now):
-        """a match is loading: the summary still open (if any) is over, its map and mode are kept as a fallback, and checking sleeps"""
-        self.log("loading screen", got)
-        m = None
-        if not self.open_tournament(): m = self.finish(); self.reset()  # a tournament's later rounds belong to the same match
-        self.pre, self.t_pre = got, now
-        if self.gate: self.sleep_until = now + SLEEP; self.ui(None)
-        return m
-
-    def finish(self, timeout=False):
-        for k in ('team', 'perf', 'score', 'prog'):  # pictures kept but not read yet (page skipped): read them before the match is closed
-            for _ in range(3):
-                if self.unread.get(k) and k not in self.st and not self.saved: self.scan(k, False, time.time())
-        m = self.s.flush()
-        if m and self.pre and self.t_pre <= m["ts"] < self.t_pre + 3600:  # shortcut: an hour bounds a stale loading screen (a missed summary); a tournament fits
-            m.update({k: v for k, v in self.pre.items() if v and not m.get(k)}); self.pre = None  # the after-match header decides, the loading screen fills gaps
-        if timeout and not m: self.gone_at = None
-        if not m and self.saved: self.ui("", "", "", "hide", (), 3); self.linger = time.time() + 4  # left the summary: the saved message goes in 3 s
-        elif not m and time.time() > self.linger: self.ui(None)  # left with nothing to save: the box must not linger
-        if not m: self.reset()  # screen left: ready for the next match
-        if not m: return None
-        self.saved = True
-        return m
-
     def after_save(self, m, ok):
         r = m.get("result", "")
-        rs = f"RS {m['rs_delta']:+d}" if m.get("rs_delta") is not None else ""
-        sub = " · ".join(x for x in (rs, f"{m.get('kills', 0)} elims", f"{m.get('assists', 0)} assists", f"{m.get('deaths', 0)} deaths", f"{m.get('damage', 0):,} dmg") if x)
+        parts = (f"RS {m['rs_delta']:+d}" if m.get("rs_delta") is not None else "",) + tuple(f"{m[k]:,} {n}" for k, n in (("kills", "elims"), ("assists", "assists"), ("deaths", "deaths"), ("damage", "dmg")) if m.get(k) is not None)
         note = m.get("note")
         self.ui(f"Match saved · {r.upper()}" if ok else "Not saved", " · ".join(x for x in (m.get("mode"), m.get("map")) if x) or ("no result read" if not ok else ""),
-                f"Screens disagreed: {note}" if note else sub, ("ok" if r == "win" else "err") if ok else "warn", self.steps(), 15)
+                f"Screens disagreed: {note}" if note else " · ".join(x for x in parts if x), ("ok" if r == "win" else "err") if ok else "warn", self.steps(), 15)
 
 def main():
     cfg = load_config()

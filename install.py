@@ -30,7 +30,7 @@ def main(cmd, argv):
         if a.purge:  # only our own files: the folder may hold other things
             for n in ("matches.db", "config.json", "ocr.ps1"): 
                 if os.path.exists(os.path.join(watch.DATA, n)): os.remove(os.path.join(watch.DATA, n))
-            for d in ("runs", "ranked_samples"): shutil.rmtree(os.path.join(watch.DATA, d), ignore_errors=True)
+            for d in ("runs", "failed", "ranked_samples"): shutil.rmtree(os.path.join(watch.DATA, d), ignore_errors=True)
             shutil.rmtree(watch.WEB, ignore_errors=True)
         print("shortcut removed" + ("; history, settings and pictures deleted (the .pyz is left)" if a.purge else f"; data kept in {watch.DATA}")); return
     if not watch.SELF.lower().endswith(".pyz"): sys.exit("run install from the built FinalsTracker.pyz (python build.py)")
