@@ -1,8 +1,10 @@
-Tag: v1.0.0
-Title: Finals Tracker 1.0.0
-Asset: dist/FinalsTracker.pyz (84 KB, SHA-256 7b513462e640a90f47b407644c4dde39583bef1344be61de8c85b4e05bf883f8)
+Tag: v1.1.0
+Title: Finals Tracker 1.1.0
+Asset: dist/FinalsTracker.pyz (87 KB, SHA-256 f00cb8eabdb785f13d6e65ec41b0f328785f5ef0b981b7f4028d9bb5847d3a11)
 
 ---
+
+**New in 1.1.0:** recognises the loading screen before a match. The tracker sleeps for the first 3 minutes of each match, and the loading screen's map and mode fill in when the after-match header can't be read.
 
 Saves your THE FINALS match stats automatically: result, mode, map, kills, deaths, assists, damage, support, objective, revives, XP, fans and Rank Score changes. It reads the after-match screens with screenshots and Windows' built-in OCR. It never touches the game's files or memory.
 

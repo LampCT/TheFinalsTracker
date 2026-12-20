@@ -67,7 +67,7 @@ LABELS = {"standout": .11, "team": .21, "perf": .084, "summary": .1928, "score":
 class FakeScreen:
     """what the helper would see: screen = team|after|None, tab = the lit tab key; reads come from saved fixtures"""
     import json as _j
-    settled = True; last = []; s = 1
+    settled = True; last = []; s = 1; banner = False
     def __init__(self): self.screen = None; self.tab = None; self.reads = {}
     def fx(self, n): return self._j.load(open(f"fixtures/{n}.json", encoding="utf-8"))
     def lit(self, pt):
@@ -421,4 +421,30 @@ def test_fast_skips():
         assert {"team", "perf", "score", "prog"} <= set(pages), (d, pages)
         assert (m["map"], m["mode"], m["result"], m["damage"], m["revives"], m["fans"], m["combat"]) == ("Seoul", "Ranked Cashout", "loss", 2912, 0, 365, 12918), (d, m)
 
-if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); print("ok2")
+def test_loading_screen():
+    """the loading screen before a match: recognised, its map and mode kept as a fallback, and the watcher sleeps"""
+    import json, watch
+    f = lambda n: json.load(open(f"fixtures/{n}.json", encoding="utf-8"))
+    flat = [(0, 127, 47)] * 13 + [(21, 29, 19)]  # measured on both real loading screens (the logo at x 1850, y 56)
+    assert watch.banner(flat) and not watch.banner([(31, 23, 31)] * 14) and not watch.banner([(0, 0, 0)] * 14)  # not the summary bar, not black
+    assert watch.parse_loading(f("load_pointbreak")) == {"map": "Bernal", "mode": "Point Break"}
+    assert watch.parse_loading(f("load_ranked")) == {"map": "Bernal", "mode": "Ranked Cashout"}
+    assert watch.parse_loading([{"t": "BLUE", "x": .2, "y": .18}]) == {}  # a flat sky without a map name is not a loading screen
+    class Load(FakeScreen):
+        probes = 0
+        def probe(self, tabs): self.probes += 1; return FakeScreen.probe(self, tabs)
+    o = Load(); o.banner = True; o.reads[watch.LOADREG] = f("load_pointbreak")
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None)
+    r.s.add({"result": "loss", "kills": 4, "map": "Monaco"}); r.saved = False
+    m = r.step(); assert m and m["map"] == "Monaco" and not r.saved, m  # the summary still open belongs to the previous match: saved now, not given Bernal
+    assert r.pre == {"map": "Bernal", "mode": "Point Break"} and r.sleep_until > 0 and r.wait <= 5
+    n = o.probes; r.step(); assert o.probes == n  # asleep: not even a pixel probe
+    r.sleep_until = 0; r.reset(); r.s.add({"result": "win", "kills": 9}); r.s.ts = int(r.t_pre) + 300
+    m = r.finish(); assert (m["map"], m["mode"]) == ("Bernal", "Point Break") and r.pre is None, m  # header lost both: the loading screen fills them
+    r.reset(); r.pre, r.t_pre = {"map": "Bernal", "mode": ""}, 0; r.s.add({"result": "win", "kills": 9})
+    assert "map" not in r.finish()  # a loading screen from long ago is not used
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.tourney = True; r.s.add({"kills": 3}); r.t_load = 0
+    assert r.step() is None and r.s.data == {"kills": 3}  # between tournament rounds: the match stays open
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); r.gate = False; r.step(); assert r.sleep_until == 0 and r.pre  # --poll-always: read, no sleep
+
+if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); print("ok2")

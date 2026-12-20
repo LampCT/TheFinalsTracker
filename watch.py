@@ -199,6 +199,24 @@ def parse_round(words):
     m = re.search(r"ROUND\s*(\d)\s*/\s*(\d)", text)
     return (int(m[1]), int(m[2])) if m else None
 
+LOADREG = (40, 80, 960, 350)  # loading screen: the map in big letters on the top banner, the mode title just under the banner
+SLEEP = 180  # after a loading screen nothing is checked for this long; the shortest real gap from one summary to the next was 651 s (10 logged matches)
+
+def parse_loading(words):
+    """loading screen before a match (seen: 'BERNAL' over 'POINT BREAK' / 'RANKED TOURNAMENT/ KNOCKOUT ROUNDS') -> {map, mode} or {}"""
+    line = lambda y0, y1: " ".join(w["t"] for w in sorted(words, key=lambda w: (round(w["y"], 2), w["x"])) if y0 < w["y"] < y1 and w["x"] < .5)
+    mp = closest(line(.05, .27), MAPS)  # the weather / time line under the name sits at y .30
+    if mp not in MAPS: return {}  # the map name is the proof it is a loading screen
+    mode = line(.34, .40)
+    mode = "Ranked Cashout" if "RANKED" in mode.upper() else closest(mode, MODES) if mode else ""
+    return {"map": mp, "mode": mode if mode in MODES else ""}
+
+def banner(cols):
+    """loading screen cue from the bar probe points: one flat colour across the top (measured 0/127/47 on 13 of 14; a logo covers x 1850, y 56).
+    Not the summary bar and not black; a plain sky passes too, so parse_loading confirms"""
+    ref = cols[3]  # x 1000, y 8
+    return max(ref) > 60 and not bar_pixel(*ref) and sum(all(abs(a - b) <= 8 for a, b in zip(c, ref)) for c in cols) >= 12
+
 LIMITS = {"kills": 150, "deaths": 150, "assists": 150, "revives": 100, "objectives": 150, "damage": 60000, "combat": 60000,
           "support": 40000, "objective": 40000, "xp": 30000, "fans": 30000, "rs": 99999, "rs_delta": 5000}  # beyond this it is an OCR slip, not a score
 
@@ -270,7 +288,7 @@ def single_instance():
 
 class Ocr:
     def __init__(self, screen=-1, save=None):
-        self.save = save; self.n = 0; self.last = []; self.settled = True; self.screen = screen; self.p = None; self.start()
+        self.save = save; self.n = 0; self.last = []; self.settled = True; self.banner = False; self.screen = screen; self.p = None; self.start()
     def start(self):
         if self.p:  # a dead or stuck helper: end it and drop its pipes (an unflushed pipe would raise again when collected)
             if self.p.poll() is None: self.p.kill()
@@ -309,7 +327,7 @@ class Ocr:
         """one round trip: which tab points are bright, and is the summary bar on screen (>= 10 of its 14 points)"""
         pts = list(tabs) + BARPTS
         cols = [tuple(int(v) for v in c.split(",")) for c in self.ask("c " + " ".join(f"{round(x * self.s)} {round(y * self.s)}" for x, y in pts)).split()]
-        n = len(tabs)
+        n = len(tabs); self.banner = banner(cols[n:])
         return tuple(sum(c) / 3 > 120 for c in cols[:n]), sum(bar_pixel(*c) for c in cols[n:]) >= 10
     def lit(self, pt):  # tab highlight: bright pixel on a dark bar
         return int(self.ask(f"p {round(pt[0] * self.s)} {round(pt[1] * self.s)}") or 0) > 120
@@ -345,6 +363,7 @@ class Run:
         self.ranked, self.rank_last, self.round, self.tourney, self.final, self.gap, self.wait_ui = False, None, None, False, False, 0, False
         self.fail, self.retry_at, self.place_read, self.bar, self.bar_kind, self.t_bar, self.gone_steps, self.t_podium = {}, {}, False, None, None, 0, set(), 0
         self.lit_now, self.probed, self.down, self.restarted = set(), set(), False, False
+        self.pre, self.t_pre, self.t_load, self.sleep_until = None, 0, 0, 0  # pre: map/mode from the loading screen; reset() keeps it
 
     def steps(self, cur=None):
         return tuple("active" if k == cur else "done" if k in self.st else "skip" if self.fail.get(k) or k in self.gone_steps else "todo" for k, _, _ in STEPS)
@@ -481,11 +500,16 @@ class Run:
     def step(self):
         """one loop (~0.3 s): -> a match to save, or None"""
         o, s, st = self.o, self.s, self.st
+        if time.time() < self.sleep_until:  # a match is being played: no screen checks at all
+            self.wait = min(5.0, self.sleep_until - time.time()); return None
         keys = list(self.bar or ())  # this page's tab points ride along in the same grab: no extra round trip per tab
         flags, bar = o.probe(list(TABPTS) + [self.bar[k] for k in keys])
         probes, self.probed, self.lit_now = flags[:len(TABPTS)], set(keys), {k for k, f in zip(keys, flags[len(TABPTS):]) if f}
         lit = any(probes)
         now = time.time()
+        if o.banner and not bar and now - self.t_load > 3:  # one OCR at most every 3 s, for a sky that looks like a banner
+            self.t_load = now; got = parse_loading(o.region("loading", LOADREG, 2))
+            if got: return self.loading(got, now)
         if self.gate and self.is_idle(bar, lit, now): return None
         # an unrecognised header is looked at again even while tabs are lit (a garbled first read must not stall the whole page)
         if (probes, bar) != self.pat or ((not lit or self.kind is None) and now - self.t_strip > 2) or (self.kind == "after" and "hdr" not in st and now - self.t_strip > 1.5):
@@ -602,11 +626,22 @@ class Run:
         ready = NEED - self.gone_steps <= self.st and ("hdr" in self.st or self.hdr_try >= 3)
         return self.finish() if ready and self.kind == "after" else None
 
+    def loading(self, got, now):
+        """a match is loading: the summary still open (if any) is over, its map and mode are kept as a fallback, and checking sleeps"""
+        self.log("loading screen", got)
+        m = None
+        if not self.open_tournament(): m = self.finish(); self.reset()  # a tournament's later rounds belong to the same match
+        self.pre, self.t_pre = got, now
+        if self.gate: self.sleep_until = now + SLEEP; self.ui(None)
+        return m
+
     def finish(self, timeout=False):
         for k in ('team', 'perf', 'score', 'prog'):  # pictures kept but not read yet (page skipped): read them before the match is closed
             for _ in range(3):
                 if self.unread.get(k) and k not in self.st and not self.saved: self.scan(k, False, time.time())
         m = self.s.flush()
+        if m and self.pre and self.t_pre <= m["ts"] < self.t_pre + 3600:  # shortcut: an hour bounds a stale loading screen (a missed summary); a tournament fits
+            m.update({k: v for k, v in self.pre.items() if v and not m.get(k)}); self.pre = None  # the after-match header decides, the loading screen fills gaps
         if timeout and not m: self.gone_at = None
         if not m and self.saved: self.ui("", "", "", "hide", (), 3); self.linger = time.time() + 4  # left the summary: the saved message goes in 3 s
         elif not m and time.time() > self.linger: self.ui(None)  # left with nothing to save: the box must not linger
