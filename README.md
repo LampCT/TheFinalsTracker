@@ -24,4 +24,4 @@ Clear THE FINALS' Launch Options in Steam, then delete the folder. To remove onl
 
 ---
 
-Developers: `python build.py` builds `dist/FinalsTracker.pyz`; `python test_tracker.py` runs the tests. Notes are in RECOMMENDATION.md and RESEARCH.md.
+Developers: `python build.py` builds `dist/FinalsTracker.pyz`; `python test_tracker.py` runs the tests.
