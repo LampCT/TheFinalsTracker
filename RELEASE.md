@@ -1,6 +1,6 @@
 Tag: v1.2.0
 Title: Finals Tracker 1.2.0
-Asset: dist/FinalsTracker.pyz (84 KB, SHA-256 e701b14da4e14cbbe06bb3423702ddefd7ebef6facf8c1149e119552684333e9)
+Asset: dist/FinalsTracker.pyz (84 KB, SHA-256 3f38f1db68923c4ab59eedd3cbd74f569795a4ac95c46529f5e0e86d32c108fa)
 
 ---
 
