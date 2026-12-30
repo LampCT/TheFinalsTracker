@@ -291,15 +291,20 @@ class Session:
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console flash when started from pythonw
 GAME = "Discovery-*"  # THE FINALS runs as Discovery-d.exe (seen in tasklist); the install also holds Discovery-e.exe. Not the Discovery.exe launcher
 
-def game_in_front():
-    """True/False/None: is THE FINALS the foreground window? Its title carries invisible characters and its window class changes every launch,
-    so the title is compared with those removed. Reads the window title only; the game process is not opened."""
+def shown_at(x, y):
+    """what window covers that screen point: "game" | "other" | None (cannot tell). The point, not the focus: with two monitors the game stays
+    visible while another screen has the focus. The title carries invisible characters, so it is compared with those removed, and exactly:
+    a browser tab about the game (this tool's own history page too) must not pass. Reads the window title only; the game process is not opened."""
     import ctypes, unicodedata
+    from ctypes import wintypes
     try:
-        u = ctypes.windll.user32; h = u.GetForegroundWindow(); buf = ctypes.create_unicode_buffer(256); u.GetWindowTextW(h, buf, 256)
-    except OSError: return None
-    t = "".join(c for c in buf.value if unicodedata.category(c) != "Cf" and not c.isspace()).upper()
-    return "THEFINALS" in t
+        u = ctypes.windll.user32; u.WindowFromPoint.argtypes, u.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
+        u.GetAncestor.argtypes, u.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+        h = u.GetAncestor(u.WindowFromPoint(wintypes.POINT(x, y)), 2); buf = ctypes.create_unicode_buffer(256)
+        if not h: return None
+        u.GetWindowTextW(wintypes.HWND(h), buf, 256)
+    except (OSError, AttributeError): return None
+    return "game" if "".join(c for c in buf.value if unicodedata.category(c) != "Cf" and not c.isspace()).upper() == "THEFINALS" else "other"
 
 def game_running(name=GAME):
     r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"], capture_output=True, text=True, creationflags=NOWIN)
@@ -457,6 +462,7 @@ class Run:
         self.o, self.player, self.log, self.ui, self.m = o, player, log, ui, Match()
         self.pat, self.t_strip, self.gone_at, self.linger, self.t_bar = None, 0, None, 0, 0
         self.gate, self.wait, self.idle_n, self.t_full, self.idle, self.fg_seen = True, .25, 0, 0, False, False
+        self.front, self.t_start = lambda: None, time.time()  # front: what covers the game's screen (see shown_at); main() sets it
         self.lit_now, self.down, self.restarted = set(), False, False
         self.pre, self.t_pre, self.t_load, self.sleep_until = None, 0, 0, 0  # pre: map/mode from the loading screen; reset() keeps it
         self.place, self.queued, self.t_loadfail = None, "", 0  # place: menu | queue | match | None (unknown: the header read decides)
@@ -482,6 +488,13 @@ class Run:
         """one loop (~0.3 s): -> a match to save, or None"""
         if time.time() < self.sleep_until:  # a match is being played: no screen checks at all
             self.wait = min(5.0, self.sleep_until - time.time()); return None
+        if self.covered(): # another window is there: its text is not ours to read. Only frames already captured from the game are read
+            self.wait = 1.0
+            for k in PAGES:
+                if self.m.unread.get(k) and self.scan(k, False, time.time()): return self.done_check()
+            if not self.m.data or self.m.saved: return None
+            self.gone_at = self.gone_at or time.time()  # an open match still closes, so the history page shows it when you switch to it
+            return self.finish(timeout=True) if time.time() - self.gone_at > self.gone_limit() else None
         keys = list(self.m.bar or ())  # this page's tab points ride along in the same grab: no extra round trip per tab
         flags, bar = self.o.probe(list(TABPTS) + [self.m.bar[k] for k in keys])
         probes, self.lit_now = flags[:len(TABPTS)], {k for k, f in zip(keys, flags[len(TABPTS):]) if f}
@@ -511,9 +524,15 @@ class Run:
         if m.kind == "team": self.team_page(probes); return None
         return self.done_check() if m.bar_kind == "after" else None  # tab names not read yet: wait
 
+    def covered(self):
+        """another window over the game's screen. Before the game was ever seen (it is still starting) this holds for 10 minutes only:
+        shortcut: if the game's title ever changes, reading resumes by itself instead of recording nothing"""
+        w = self.front()
+        if w == "game" and not self.fg_seen: self.fg_seen = True; self.log("game window seen: other windows are not read")
+        return w == "other" and (self.fg_seen or time.time() - self.t_start < 600)
+
     def is_idle(self, bar, now):
-        """no match screen and nothing pending (gameplay, loading, queue, menu): look again later, with growing gaps (0.5 s to 2 s; 4 s while another
-        window is in front). A full header read every 10 s stays as a safety net in case the bar ever changes colour."""
+        """no match screen and nothing pending (gameplay, loading, queue, menu): look again later, with growing gaps (0.5 s to 2 s). A full header read every 10 s stays as a safety net in case the bar ever changes colour."""
         m = self.m
         between = self.open_tournament() and m.kind is None and not any(m.unread.values())  # between ranked rounds: ~10 min of play, nothing to read
         if bar or not between and (any(m.unread.values()) or m.kind is not None or m.saved or m.data or m.st or m.tourney):
@@ -526,9 +545,6 @@ class Run:
         if not between: self.gone_at = None  # a safety-net read with nothing pending must not leave a 'screen gone' timer running; a tournament keeps its 1500 s one
         if not self.idle: self.idle = True; self.log("no match screen: checking lightly")
         self.idle_n = min(self.idle_n + 1, 8); self.wait = PLACE_WAIT.get(self.place, min(2.0, .5 * 1.5 ** self.idle_n))  # capped: an hour idle overflowed the power and stopped the watcher
-        front = game_in_front()
-        self.fg_seen = self.fg_seen or bool(front)
-        if self.fg_seen and front is False: self.wait = 4.0
         return True
 
     def look_place(self):
@@ -790,7 +806,7 @@ def main():
         import box as boxmod; box = boxmod.Box(o.sx, o.sy, *o.res, dot=not a.no_dot)
     def ui(header, line="", sub="", kind="info", steps=(), hide_after=0):
         if box: box.post(header, line, sub, kind, steps, hide_after)
-    r = Run(o, a.player, log, ui); r.gate = not a.poll_always; stop = threading.Event()
+    r = Run(o, a.player, log, ui); r.gate = not a.poll_always; r.front = lambda: shown_at(o.sx + o.res[0] // 2, o.sy + o.res[1] // 2); stop = threading.Event()
     def record(m):
         c = tracker.connect(); ok = True
         if not m.get("result"):  # unread result is still a match, if any stat was read

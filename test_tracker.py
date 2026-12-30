@@ -532,4 +532,15 @@ def test_places():
     assert o.kept == "loadfail" and any("map unread" in l[0] for l in logs)  # a banner with text but no map: logged, picture kept
     n = len(logs); r.t_load = 0; r.step(); assert len(logs) == n  # once a minute at most
 
-if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); test_places(); test_rapid(); print("ok2")
+def test_covered():
+    """another window over the game's screen: nothing is captured. Before the game was ever seen, only for 10 minutes"""
+    import watch
+    o, seen = FakeScreen(), []; o.probe = lambda tabs: seen.append(1) or ((False,) * len(tabs), False)
+    r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); w = ["other"]; r.front = lambda: w[0]
+    r.step(); assert not seen
+    r.t_start -= 601; r.step(); assert len(seen) == 1  # the game never showed: the title check is not trusted
+    w[0] = "game"; r.step(); w[0] = "other"; r.step(); assert len(seen) == 2
+    w[0] = "other"; r.m.add({"result": "win", "kills": 3}); assert r.step() is None
+    r.gone_at -= 2000; assert r.step()["kills"] == 3 and len(seen) == 2  # saved while covered, without a capture
+
+if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); test_places(); test_covered(); test_rapid(); print("ok2")

@@ -1,6 +1,6 @@
 # Finals Tracker
 
-Saves your THE FINALS match stats automatically. It reads the after-match screens with screenshots and Windows' built-in text recognition. It never touches the game.
+Saves your THE FINALS match stats automatically. It reads the after-match screens with screenshots and Windows' built-in text recognition. It never touches the game, and does not read the screen while another window covers the game.
 
 ## Install
 
