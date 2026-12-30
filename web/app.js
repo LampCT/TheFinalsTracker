@@ -6,8 +6,15 @@ const COLS = [["ts", "When"], ["mode", "Mode"], ["map", "Map"], ["result", "Resu
 const state = { sort: "ts", dir: -1, generated: 0 };
 const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);  // match text comes from OCR: never raw HTML
 const fmt = v => (v == null ? "" : v.toLocaleString());
-const kd = m => (m.deaths ? m.kills / m.deaths : m.kills || 0);
+const signed = v => (v > 0 ? "+" : "") + v.toLocaleString();
+const kd = m => (m.kills == null || m.deaths == null ? null : m.deaths ? m.kills / m.deaths : m.kills);  // unread stays empty, never 0
 const matches = () => (window.FINALS && window.FINALS.matches || []).map(m => ({ ...m, kd: kd(m) }));
+const when = (m, o) => new Date(m.ts * 1000).toLocaleString([], o || { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const letter = r => (r === "win" ? "W" : r === "loss" ? "L" : "·");
+const record = rows => [rows.filter(m => m.result === "win").length, rows.filter(m => m.result === "loss").length];
+const read = (rows, k) => rows.map(m => m[k]).filter(v => v != null);  // averages use the read values only
+const mean = v => v.reduce((a, b) => a + b, 0) / v.length;
+const ratio = rows => { const b = rows.filter(m => m.kd != null), d = b.reduce((a, m) => a + m.deaths, 0), k = b.reduce((a, m) => a + m.kills, 0); return b.length ? (d ? k / d : k) : null; };
 
 function fillSelect(sel, label, values) {
   const cur = sel.value; sel.innerHTML = `<option value="">${label}</option>` + [...new Set(values.filter(Boolean))].sort().map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
@@ -20,59 +27,80 @@ function filtered(all) {
   return all.filter(m => m.ts >= cut && (!mode || m.mode === mode) && (!map || m.map === map) && (!res || m.result === res));
 }
 
-function tiles(rows) {
-  const n = rows.length, w = rows.filter(m => m.result === "win").length, l = rows.filter(m => m.result === "loss").length, o = n - w - l;
-  const read = k => rows.map(m => m[k]).filter(v => v != null);  // an unread number is empty, not 0: averages use the read ones only
-  const avg = k => { const v = read(k); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : "–"; };
-  const both = rows.filter(m => m.kills != null && m.deaths != null), kills = both.reduce((a, m) => a + m.kills, 0), deaths = both.reduce((a, m) => a + m.deaths, 0);
-  const ranked = rows.filter(m => m.rs_delta != null), rsSum = ranked.reduce((a, m) => a + m.rs_delta, 0);
-  const t = [["Matches", n, ""], ["Record", `${w}–${l}${o ? ` (+${o})` : ""}`, w >= l ? "win" : "loss"], ["Win rate", w + l ? Math.round(100 * w / (w + l)) + "%" : "–", ""],
-    ["K/D", deaths ? (kills / deaths).toFixed(2) : kills, ""], ["Avg elims", avg("kills"), ""], ["Avg damage", fmt(avg("damage")), ""], ["Avg combat", fmt(avg("combat")), ""]].concat(ranked.length ? [["Avg RS / match", (rsSum / ranked.length > 0 ? "+" : "") + (rsSum / ranked.length).toFixed(0), ""],
-    ["Avg placement", (ranked.filter(m => m.place).reduce((a, m) => a + m.place, 0) / (ranked.filter(m => m.place).length || 1)).toFixed(1), ""]] : []);
-  $("tiles").innerHTML = t.map(([k, v, c]) => `<div class="tile ${c}"><b>${v}</b><small>${k}</small></div>`).join("");
+// figures, banner and chart take rows oldest first
+function figures(rows) {
+  const n = rows.length, last = rows[n - 1];
+  let streak = 0; while (streak < n && rows[n - 1 - streak].result === last.result) streak++;
+  const [w, l] = record(rows), [w10, l10] = record(rows.slice(-10)), r = ratio(rows);
+  const ranked = read(rows, "rs_delta"), places = read(rows, "place").filter(p => p > 0);
+  const f = [["Streak", letter(last.result) + streak], ["Last 10", `${w10}–${l10}`], ["Win rate", w + l ? Math.round(100 * w / (w + l)) + "%" : "–", `of ${n} matches`], ["K/D", r == null ? "–" : r.toFixed(2)]];
+  if (ranked.length) f.push(["Avg RS", signed(Math.round(mean(ranked)))]);
+  if (places.length) f.push(["Avg placement", mean(places).toFixed(1)]);
+  $("figs").innerHTML = f.map(([k, v, sub]) => `<div class="fig"><small>${k}</small><b>${v}</b> <span>${sub || ""}</span></div>`).join("");
 }
 
-function trend(rows) {
-  const r = [...rows].sort((a, b) => a.ts - b.ts).slice(-30);
-  if (!r.length) { $("trend").hidden = true; return; } $("trend").hidden = false;
-  // drawn at the card's real width in pixels: a fixed viewBox stretched to fit squashed the dots and the labels
-  const W = Math.max(200, ($("trend").clientWidth || 0) - 32), H = 120, L = 28, top = 10, bot = 16;
-  const max = Math.max(1, ...r.map(m => m.kd)), y = v => top + (1 - v / max) * (H - top - bot);
-  const x = i => (r.length > 1 ? L + i * (W - L - 8) / (r.length - 1) : (W + L) / 2);
-  const pts = r.map((m, i) => [x(i).toFixed(1), y(m.kd).toFixed(1)]);
-  $("trend").innerHTML = `<h3>Recent form (last ${r.length})</h3><div class="form">${r.map(m => `<i class="${esc(m.result)}" title="${new Date(m.ts * 1000).toLocaleString()} · ${esc(m.result)}"></i>`).join("")}</div>
-    <h3>K/D per match</h3><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><line x1="${L}" x2="${W}" y1="${y(1)}" y2="${y(1)}"/>
-    <text x="0" y="${top + 4}">${max.toFixed(1)}</text><text x="0" y="${y(1) + 4}">1.0</text><text x="0" y="${H - bot + 4}">0</text>
-    <polyline points="${pts.map(p => p.join(",")).join(" ")}"/>${pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="3.5"><title>${new Date(r[i].ts * 1000).toLocaleDateString()} · K/D ${r[i].kd.toFixed(2)}</title></circle>`).join("")}</svg>`;
+// the latest match; a full bar is the best match shown, the white mark the average
+function banner(rows) {
+  const m = rows[rows.length - 1], r = m.result, ranked = m.mode === "Ranked Cashout" || m.rs_delta != null;
+  const meter = (name, key) => {
+    const all = read(rows, key), v = m[key], best = Math.max(1, ...all), avg = all.length ? mean(all) : null, d = v == null ? 0 : Math.round(v - avg);
+    return `<div class="meter"><span>${name}</span><i>${v == null ? "" : `<u style="width:${100 * v / best}%"></u>`}${avg == null ? "" : `<s style="left:${100 * avg / best}%"></s>`}</i><b>${v == null ? "–" : fmt(v)}</b><em class="${d > 0 ? "up" : d < 0 ? "down" : ""}">${v == null ? "" : signed(d)}</em></div>`;
+  };
+  const rank = [m.place ? `Placed ${m.place}` : "", m.rs_delta == null ? "Rank score not read" : `RS ${signed(m.rs_delta)}` + (m.rs ? ` · now ${fmt(m.rs)}` : "")].filter(Boolean).join(" · ");
+  $("banner").innerHTML = `<div class="flag ${esc(r)}"><b>${r === "win" || r === "loss" ? r : m.place ? "#" + esc(m.place) : "Played"}</b><strong>${esc(m.map || "Unknown map")}</strong><span>${esc(m.mode || "Unknown mode")} · ${when(m)}</span></div>
+    <div class="stats"><div class="kda"><b>${[m.kills, m.deaths, m.assists].map(v => (v == null ? "–" : esc(v))).join(" / ")}</b><span>elims / deaths / assists</span>${ranked ? `<mark>${esc(rank)}</mark>` : ""}</div>
+    ${meter("Elims", "kills")}${meter("Damage", "damage")}${meter("Combat", "combat")}<small>Full bar is your best match. White mark is your average.</small></div>`;
+}
+
+// K/D of the last 30, grouped by day; the dashed line is the K/D of everything shown
+function chart(rows) {
+  const r = rows.slice(-30), top = Math.max(2, Math.ceil(Math.max(...r.map(m => m.kd || 0)))), step = Math.ceil(top / 5), line = ratio(rows);
+  const days = [];
+  for (const m of r) { const d = when(m, { month: "short", day: "numeric" }); if (!days.length || days[days.length - 1][0] !== d) days.push([d, []]); days[days.length - 1][1].push(m); }
+  let grid = ""; for (let v = 0; v <= top; v += step) grid += `<div class="grid" style="bottom:calc(var(--h) * ${v / top})"><span>${v}</span></div>`;
+  const bar = m => {
+    const t = esc(`${m.map || "Unknown map"}, ${m.result}, K/D ${m.kd == null ? "not read" : m.kd.toFixed(2)}, ${when(m)}`);
+    return `<button class="${esc(m.result)}" style="height:${m.kd == null ? 0 : Math.max(2, 100 * m.kd / top)}%" title="${t}" data-tip="${t}" aria-label="${t}"></button>`;
+  };
+  const day = ([d, ms]) => { const [w, l] = record(ms); return `<div class="day" style="flex:${ms.length}"><div class="bars">${ms.map(bar).join("")}</div><div class="letters">${ms.map(m => `<span class="${esc(m.result)}">${letter(m.result)}</span>`).join("")}</div><div class="date">${d} · ${w}–${l}</div></div>`; };
+  $("chart").innerHTML = `<div class="chart-head"><h3>K/D, last ${r.length} matches</h3><span id="tip">${line == null ? "" : `Dashed line: your K/D of ${line.toFixed(2)}. `}Point at a bar for its match.</span></div>
+    <div class="scroll"><div class="plot">${grid}${line == null ? "" : `<div class="grid avg" style="bottom:calc(var(--h) * ${Math.min(1, line / top)})"></div>`}${days.map(day).join("")}</div></div>`;
 }
 
 function table(rows) {
   const k = state.sort, d = state.dir;
   rows = [...rows].sort((a, b) => (a[k] > b[k] ? 1 : a[k] < b[k] ? -1 : 0) * d);
-  $("t").tHead.innerHTML = "<tr>" + COLS.map(([key, name]) => `<th data-k="${key}">${name}${key === k ? (d > 0 ? " ▲" : " ▼") : ""}</th>`).join("") + "</tr>";
+  $("t").tHead.innerHTML = "<tr>" + COLS.map(([key, name]) => `<th data-k="${key}" tabindex="0">${name}${key === k ? (d > 0 ? " ▲" : " ▼") : ""}</th>`).join("") + "</tr>";
   $("t").tBodies[0].innerHTML = rows.map(m => "<tr>" + COLS.map(([key]) => {
     const v = m[key];
-    if (key === "ts") return `<td class="dim">${new Date(v * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</td>`;
+    if (key === "ts") return `<td class="dim">${when(m)}</td>`;
     if (key === "result") return `<td><span class="badge ${esc(v)}">${esc(v)}</span></td>`;
-    if (key === "kd") return `<td>${v.toFixed(2)}</td>`;
-    if (key === "rs_delta") return `<td class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${v == null ? "" : (v > 0 ? "+" : "") + v}</td>`;
+    if (key === "kd") return `<td>${v == null ? "" : v.toFixed(2)}</td>`;
+    if (key === "rs_delta") return `<td class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${v == null ? "" : signed(v)}</td>`;
     if (key === "note") return `<td class="note" title="${esc(v)}">${esc(v)}</td>`;
     return `<td>${typeof v === "number" ? (key === "place" && !v ? "" : fmt(v)) : esc(v)}</td>`;
   }).join("") + "</tr>").join("");
-  $("empty").hidden = rows.length > 0;
-  $("empty").textContent = window.FINALS ? "No matches yet. Play one and it appears here." : "No data.js next to this page yet. It is written when the first match is saved.";
 }
 
 function render() {
   const all = matches(); fillSelect($("f-mode"), "Any mode", all.map(m => m.mode)); fillSelect($("f-map"), "Any map", all.map(m => m.map));
-  const rows = filtered(all); tiles(rows); trend(rows); table(rows);
+  const rows = filtered(all).sort((a, b) => a.ts - b.ts);
+  $("figs").hidden = $("banner").hidden = $("chart").hidden = !rows.length;
+  if (rows.length) { figures(rows); banner(rows); chart(rows); }
+  table(rows);
+  $("empty").hidden = rows.length > 0;
+  $("empty").textContent = !window.FINALS ? "No data.js next to this page yet. It is written when the first match is saved." : all.length ? "No matches for these filters." : "No matches yet. Play one and it shows up here by itself.";
   $("updated").textContent = window.FINALS ? "Updated " + new Date(window.FINALS.generated * 1000).toLocaleTimeString() : "";
   state.generated = window.FINALS ? window.FINALS.generated : 0;
 }
 
-$("t").tHead.addEventListener("click", e => { const k = e.target.dataset.k; if (!k) return; state.dir = state.sort === k ? -state.dir : -1; state.sort = k; render(); });
+const sortBy = e => { const k = e.target.dataset.k; if (!k || (e.type === "keydown" && e.key !== "Enter")) return; state.dir = state.sort === k ? -state.dir : -1; state.sort = k; render(); };
+$("t").tHead.addEventListener("click", sortBy);
+$("t").tHead.addEventListener("keydown", sortBy);
+const tip = e => { if (e.target.dataset.tip) $("tip").textContent = e.target.dataset.tip; };
+$("chart").addEventListener("mouseover", tip);
+$("chart").addEventListener("focusin", tip);
 ["f-range", "f-mode", "f-map", "f-result"].forEach(id => $(id).addEventListener("change", render));
-let resizing; window.addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(render, 100); });  // the graph follows the window width
 $("csv").addEventListener("click", () => {
   const rows = filtered(matches()), keys = ["ts", "mode", "map", "result", "place", "rs_delta", "kills", "deaths", "assists", "damage", "combat", "support", "objective", "revives", "xp", "fans", "note"];
   const q = v => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;

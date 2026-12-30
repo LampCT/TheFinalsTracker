@@ -54,6 +54,9 @@ CARD_X = (.175, .3375, .5, .662, .824)
 # fast reads: my card is the middle one and my scoreboard row the top one; the full regions are the fallback
 MYCARD = (810, 195, 300, 730)
 MYROW = (350, 222, 1400, 58)
+# RapidOCR reads only these rows (y, h at 1080p) of a region; recognition is 80-90% of a read and the rows between are never parsed.
+# perf: the value rows, without the AVERAGE / SEASON BEST lines under each; my card: the name, then the 8 stat rows (not the career stats)
+BANDS = {TABREG["perf"]: ((326, 40), (514, 40), (703, 40)), MYCARD: ((195, 70), (680, 240))}
 RANKBOX = (200, 600, 1500, 460)  # ranked "Rank Score Update" block at the bottom of the Tournament Result tab
 TABBAR = (100, 90, 800, 60)  # tab names; found by label because other modes have different tabs in other places
 TABKEY = (("TOURN", "result"), ("ROUND", "round"), ("STANDOUT", "standout"), ("TEAM", "team"), ("PERS", "perf"), ("MATCH", "summary"), ("SCORE", "score"), ("PROG", "prog"))
@@ -216,7 +219,7 @@ def parse_loading(words):
     mp = closest(line(.05, .27), MAPS)  # the weather / time line under the name sits at y .30
     if mp not in MAPS: return {}  # the map name is the proof it is a loading screen
     mode = line(.34, .40)
-    mode = "Ranked Cashout" if "RANKED" in mode.upper() else closest(mode, MODES) if mode else ""
+    mode = "Ranked Cashout" if re.search(r"RAN.ED|TOURN", mode.upper()) else closest(mode, MODES) if mode else ""  # RapidOCR: 'RANREDTOURN KOUT'
     return {"map": mp, "mode": mode if mode in MODES else ""}
 
 # outside the summaries (screenshots, 20 Dec, read with the real OCR): the menu's bottom-right corner shows CHANGE GAME MODE (read as
@@ -229,7 +232,9 @@ PLACE_WAIT = {"menu": 4.0, "queue": 1.0}  # menu: nothing loads before a queue; 
 def parse_menu(words):
     """menu corner -> ('queue', mode), ('menu', '') or (None, ''): queueing shows a timer (00:01) and the mode in the bar at y ~.955"""
     norm = lambda t: re.sub(r"[^A-Z]", "", t.upper().translate(str.maketrans("6015", "GOIS")))
-    if not any(difflib.SequenceMatcher(None, norm(w["t"]), "CHANGEGAMEMODE").ratio() > .7 for w in words): return None, ""
+    ws = sorted(words, key=lambda w: (round(w["y"], 2), w["x"]))
+    runs = ("".join(w["t"] for w in ws[i:i + n]) for n in (1, 2, 3) for i in range(len(ws)))  # Windows OCR glues CHANGE GAME MODE, RapidOCR splits it
+    if not any(difflib.SequenceMatcher(None, norm(t), "CHANGEGAMEMODE").ratio() > .7 for t in runs): return None, ""
     bar = [w for w in words if w["y"] > .92]
     if not any(re.fullmatch(r"\d{1,2}:\d{2}", w["t"]) for w in bar): return "menu", ""
     return "queue", parse_queue(bar)
@@ -387,10 +392,46 @@ class Ocr:
         self.ask(f"k {key} {os.path.join(d, time.strftime('%Y%m%d_%H%M%S_') + key + '.png')}")
     def probe(self, tabs):
         """one round trip: which tab points are bright, and is the summary bar on screen (>= 10 of its 14 points)"""
-        pts = list(tabs) + BARPTS
-        cols = [tuple(int(v) for v in c.split(",")) for c in self.ask("c " + " ".join(f"{round(x * self.s)} {round(y * self.s)}" for x, y in pts)).split()]
+        cols = self.pixels([(round(x * self.s), round(y * self.s)) for x, y in list(tabs) + BARPTS])
         n = len(tabs); self.banner = banner(cols[n:])
         return tuple(sum(c) / 3 > 120 for c in cols[:n]), sum(bar_pixel(*c) for c in cols[n:]) >= 10
+    def pixels(self, pts): return [tuple(int(v) for v in c.split(",")) for c in self.ask("c " + " ".join(f"{x} {y}" for x, y in pts)).split()]
+
+class RapidOcr(Ocr):
+    """RapidOCR in this process (rapid.py): frames stay numpy arrays in RAM and words come back as lists; no helper process, no text protocol.
+    Files are written only in debug runs (every read, for calibration) and for a page that keeps failing (keep). Needs its packages, see rapid.py"""
+    def start(self):
+        import rapid; self.rapid = rapid; self.h = rapid.Helper(self.screen); self.frames = {}
+        self.res, (self.sx, self.sy) = self.h.res, self.h.origin; self.s = self.res[0] / 1920
+    def alive(self): return True  # in-process: nothing to restart
+    def px(self, r): return tuple(round(v * self.s) for v in r)
+    def bands(self, r): return [(round((y - r[1]) * self.s), round(h * self.s)) for y, h in BANDS.get(r, ())]  # relative to the region
+    def read(self, name, img, x, y, bands=()):
+        words = self.last = self.h.words(img, x, y, bands)
+        if self.save:  # the whole region is kept, bands or not
+            self.n += 1; p = os.path.join(self.save, f"{self.n:03d}_{time.strftime('%H%M%S')}_{name}")
+            self.rapid.save(img, p + ".png"); open(p + ".json", "w", encoding="utf-8").write(json.dumps(words))
+        return words
+    def region(self, name, r, scale=2): x, y, w, h = self.px(r); return self.read(name, self.h.grab(x, y, w, h), x, y, self.bands(r))
+    def grab(self, key, r): x, y, w, h = self.px(r); self.frames[key] = (self.h.grab(x, y, w, h), x, y, self.bands(r))  # only the newest frame is ever read
+    def read_frame(self, key, scale=2, name=None):
+        f = self.frames.get(key); self.settled = f is not None
+        if f is None: self.last = []; return []
+        return self.read(name or key, *f)
+    def drop(self, key): self.frames.pop(key, None)
+    def keep(self, key):
+        if key not in self.frames: return
+        d = os.path.join(DATA, "failed"); os.makedirs(d, exist_ok=True); prune_runs(d, 19)
+        self.rapid.save(self.frames[key][0], os.path.join(d, time.strftime("%Y%m%d_%H%M%S_") + key + ".png"))
+    def pixels(self, pts): return self.h.pixels(pts)
+
+def make_ocr(kind, screen=-1, save=None):
+    """auto: RapidOCR when its packages import (the plain .pyz on Python 3.15 has none), else Windows OCR"""
+    if kind != "windows":
+        try: return RapidOcr(screen, save)
+        except ImportError:
+            if kind == "rapid": raise
+    return Ocr(screen, save)
 
 TABPTS = (TEAMTAB, (497, 138)) + tuple(TABS.values())
 BARPTS = [(x, y) for y in (8, 56) for x in (150, 400, 700, 1000, 1300, 1600, 1850)]  # the dark top bar of every summary and after-match screen
@@ -484,7 +525,7 @@ class Run:
             if not (self.place and self.look_place()): return False
         if not between: self.gone_at = None  # a safety-net read with nothing pending must not leave a 'screen gone' timer running; a tournament keeps its 1500 s one
         if not self.idle: self.idle = True; self.log("no match screen: checking lightly")
-        self.idle_n += 1; self.wait = PLACE_WAIT.get(self.place, min(2.0, .5 * 1.5 ** self.idle_n))
+        self.idle_n = min(self.idle_n + 1, 8); self.wait = PLACE_WAIT.get(self.place, min(2.0, .5 * 1.5 ** self.idle_n))  # capped: an hour idle overflowed the power and stopped the watcher
         front = game_in_front()
         self.fg_seen = self.fg_seen or bool(front)
         if self.fg_seen and front is False: self.wait = 4.0
@@ -723,6 +764,7 @@ def main():
     cfg = load_config()
     ap = argparse.ArgumentParser(prog="FinalsTracker"); ap.add_argument("--player", default=cfg.get("player", "")); ap.add_argument("--res", default=cfg.get("res", "1920x1080"))
     ap.add_argument("--screen", type=int, default=cfg.get("screen", -1), help="monitor index, see --list"); ap.add_argument("--list", action="store_true")
+    ap.add_argument("--ocr", choices=("auto", "rapid", "windows"), default=cfg.get("ocr", "auto"), help="text recognition: RapidOCR if installed (auto), or Windows' built-in")
     ap.add_argument("--lean", action="store_true", help="do not save the captured pictures"); ap.add_argument("--no-box", action="store_true"); ap.add_argument("--no-dot", action="store_true", help="no tracker-running dot at the top right"); ap.add_argument("--poll-always", action="store_true", help="check the screen every 0.3 s all the time (no light checking while no match screen is up)")
     ap.add_argument("--launch", action="store_true", help="start the watcher, then the game (what the shortcut runs)")
     ap.add_argument("--stop-with-game", action="store_true"); ap.add_argument("--game", default=GAME)
@@ -740,8 +782,8 @@ def main():
     prune_runs(os.path.dirname(run)); os.makedirs(run); logf = open(os.path.join(run, "timeline.log"), "a", encoding="utf-8")
     def log(msg, d=None):
         line = f"{time.strftime('%H:%M:%S')} {msg} {json.dumps(d) if d else ''}"; print(line); logf.write(line + "\n"); logf.flush()
-    o = Ocr(a.screen, None if lean else run)
-    log(f"watching screen {a.screen} {o.res}, captures in {run}; Ctrl+C to stop")
+    o = make_ocr(a.ocr, a.screen, None if lean else run)
+    log(f"watching screen {a.screen} {o.res} with {'RapidOCR' if isinstance(o, RapidOcr) else 'Windows OCR'}, captures in {run}; Ctrl+C to stop")
     if o.res != tuple(int(v) for v in a.res.split("x")): log(f"WARNING: screen is {o.res}, expected {a.res}: wrong --screen?")
     box = None
     if not a.no_box:

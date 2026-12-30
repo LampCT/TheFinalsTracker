@@ -3,7 +3,8 @@ Never takes focus and ignores the mouse, so the game keeps input. Thread-safe: c
 The box overlaps only the bottom-left of RANKBOX (parse_rank ignores that corner); the dot is outside every capture region and probe point."""
 import ctypes, queue, tkinter as tk
 
-BG, FG, DIM = "#14161a", "#e5e7eb", "#8b93a1"
+BG, FG, DIM = "#10121d", "#edeef2", "#9298ab"
+HEAD = "Bahnschrift SemiBold Condensed"  # ships with Windows 10+; Tk falls back by itself where missing
 ACCENT = {"info": "#60a5fa", "ok": "#34d399", "err": "#f87171", "warn": "#fbbf24"}
 DOT = {"todo": "#3a3f48", "active": "#60a5fa", "done": "#34d399", "skip": "#fbbf24"}
 W, H, MARGIN = 360, 118, 24
@@ -20,7 +21,7 @@ class Box:
         r.geometry(f"{w}x{h}+{sx + m}+{sy + sh - h - m}"); r.configure(bg=BG)
         self.bar = tk.Frame(r, width=5, bg=ACCENT["info"]); self.bar.pack(side="left", fill="y")
         body = tk.Frame(r, bg=BG); body.pack(side="left", fill="both", expand=True, padx=14, pady=10)
-        self.head = tk.Label(body, bg=BG, fg=FG, font=("Segoe UI Semibold", 11), anchor="w"); self.head.pack(fill="x")
+        self.head = tk.Label(body, bg=BG, fg=FG, font=(HEAD, 13), anchor="w"); self.head.pack(fill="x")
         self.line = tk.Label(body, bg=BG, fg=FG, font=("Segoe UI", 10), anchor="w", justify="left", wraplength=w - round(50 * k)); self.line.pack(fill="x", pady=(2, 0))
         self.sub = tk.Label(body, bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=w - round(50 * k)); self.sub.pack(fill="x")
         self.dots = tk.Canvas(body, bg=BG, height=10, highlightthickness=0); self.dots.pack(fill="x", side="bottom")
@@ -63,10 +64,10 @@ class Box:
         if kind == "hide":  # the player left the summary: shorten what is showing, do not cut it off
             if self.hide_at: self.hide_at = min(self.hide_at, time.time() + hide_after)
             return
-        self.bar.configure(bg=ACCENT[kind]); self.head.configure(text=header, fg=ACCENT[kind] if kind != "info" else FG)
+        self.bar.configure(bg=ACCENT[kind]); self.head.configure(text=header.upper(), fg=ACCENT[kind] if kind != "info" else FG)
         self.line.configure(text=line); self.sub.configure(text=sub)
         self.dots.delete("all")
-        for i, st in enumerate(steps): self.dots.create_oval(2 + i * 18, 2, 10 + i * 18, 10, fill=DOT[st], outline="")
+        for i, st in enumerate(steps): x = i * 22; self.dots.create_polygon(x + 4, 2, x + 22, 2, x + 18, 8, x, 8, fill=DOT[st], outline="")  # slanted segments
         self.hide_at = time.time() + (hide_after or 20)  # in-progress messages are refreshed while the page is open; a stale one expires
         self.root.deiconify(); self.root.attributes("-topmost", True)
 

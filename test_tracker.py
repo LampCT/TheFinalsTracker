@@ -10,7 +10,39 @@ def test_all():
         except err: pass
     assert c.execute("select damage, xp, assists from matches order by id").fetchall() == [(5000, None, None), (None, None, 3)]
 
-if __name__ == "__main__": test_all(); print("ok")
+def test_podium():
+    """ranked cashout top 3 is a win: on save, and on export for rows saved before the rule"""
+    d = tempfile.mkdtemp(); c = tracker.connect(os.path.join(d, "t.db"))
+    m = dict(result="loss", mode="Ranked Cashout", place=2); tracker.add_match(c, m); assert m["result"] == "win"
+    tracker.add_match(c, dict(result="loss", mode="Ranked Cashout", place=4)); tracker.add_match(c, dict(result="other", mode="Quick Cash", place=2))
+    c.execute("update matches set result='loss' where id=1"); tracker.export_js(c, d)
+    js = open(os.path.join(d, "data.js"), encoding="utf-8").read(); assert [r["result"] for r in json.loads(js[js.index("=") + 1:-1])["matches"]] == ["win", "loss", "other"]
+
+def test_rapid():
+    """RapidOCR's word splits pass the parsers; with its packages and the local screenshots, every curated screen parses (else skipped)"""
+    import watch
+    W = lambda t, x, y: {"t": t, "x": x, "y": y}
+    assert watch.parse_menu([W("CHANGE", .66, .87), W("GAME", .7, .87), W("MODE", .73, .87)]) == ("menu", "")
+    assert watch.parse_loading([W("BERNAL", .1, .18), W("RANREDTOURN", .1, .37), W("KOUT", .2, .37)])["mode"] == "Ranked Cashout"
+    d = "rapidocr_handoff/screens"
+    try: import rapid
+    except ImportError: print("test_rapid: RapidOCR not installed, screens skipped"); return
+    if not os.path.isdir(d): return
+    P = "LAMP_POST"; me = {"kills": 19, "deaths": 13, "combat": 9420}; h = rapid.Helper(image=os.path.join(d, "01_menu_idle.png"))  # one engine, screens swapped in
+    for f, r, parse, want in (("01_menu_idle", watch.MENUCORNER, watch.parse_menu, ("queue", "Quick Cash")), ("02_menu_queue", watch.MENUCORNER, watch.parse_menu, ("menu", "")),
+            ("03_loading_ranked", watch.LOADREG, watch.parse_loading, {"map": "Bernal", "mode": "Ranked Cashout"}),
+            ("04_loading_pointbreak", watch.LOADREG, watch.parse_loading, {"map": "Bernal", "mode": "Point Break"}),
+            ("06_hud_match", watch.HUDTIME, watch.parse_hud, True), ("08_team_performance", watch.STRIP, watch.parse_strip, ("team", {"result": "loss"})),
+            ("08_team_performance", watch.MYCARD, lambda w: {k: v for k, v in watch.parse_team(w, P).items() if k in me}, me),
+            ("09_tournament_result_ko", watch.RANKBOX, watch.parse_rank, {"place": 7, "rs_delta": -544, "rs": 19624}),
+            ("10_tournament_result_qualified", watch.STRIP, watch.parse_round, (2, 3)),
+            ("12_after_personal_perf", watch.TABREG["perf"], watch.parse_perf, {"damage": 4057, "assists": 0, "support": 0, "kills": 19, "deaths": 13}),
+            ("13_after_scoreboard", watch.MYROW, lambda w: {k: v for k, v in watch.parse_score(w, P).items() if k in me}, me),
+            ("14_after_progression", watch.TABREG["prog"], watch.parse_prog, {"xp": 875, "fans": 365})):
+        h.img = rapid.cv2.imread(os.path.join(d, f + ".png")); got = parse(h.words(h.grab(*r), *r[:2], [(y - r[1], hh) for y, hh in watch.BANDS.get(r, ())]))  # banded like the watcher
+        assert got == want, (f, got)
+
+if __name__ == "__main__": test_all(); test_podium(); print("ok")
 
 def test_watch():
     import json, watch
@@ -177,6 +209,7 @@ def test_idle_gating():
     o = FakeScreen(); r = watch.Run(o, "LAMP_POST", lambda *a: None, lambda *a: None); waits = []
     for _ in range(8): assert r.step() is None; waits.append(r.wait)
     assert waits[0] < waits[-1] == 2.0 or waits[-1] >= 2.0, waits  # nothing on screen: gaps grow to 2 s
+    r.idle_n = 10**4; r.step(); assert r.wait <= 5  # hours idle: no overflow (the watcher stopped after 2 h on the menu)
     o.screen, o.tab = "team", "standout"; r.t_full = time.time(); r.step()
     assert r.wait == .12 and not r.idle  # a summary bar: back to close watching, faster while it is up
     r2 = watch.Run(FakeScreen(), "LAMP_POST", lambda *a: None, lambda *a: None); r2.gate = False; r2.step(); assert r2.wait == .25  # --poll-always
@@ -499,4 +532,4 @@ def test_places():
     assert o.kept == "loadfail" and any("map unread" in l[0] for l in logs)  # a banner with text but no map: logged, picture kept
     n = len(logs); r.t_load = 0; r.step(); assert len(logs) == n  # once a minute at most
 
-if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); test_places(); print("ok2")
+if __name__ == "__main__": test_watch(); test_sources(); test_real_match(); test_run(); test_ranked_and_gap(); test_menu(); test_idle_gating(); test_header_second_pass_and_perf(); test_export_js(); test_build_and_install(); test_unattended_helpers(); test_garbled_header(); test_other_mode_and_skipped_team(); test_edge_rules(); test_detection_pass(); test_review_fixes(); test_dot_and_helper_restart(); test_fast_skips(); test_loading_screen(); test_steam_wrap(); test_places(); test_rapid(); print("ok2")

@@ -8,16 +8,18 @@
 </head>
 <body>
 <header>
-  <h1>THE FINALS <span>match history</span></h1>
+  <h1><b>The Finals</b> <span>Match history</span></h1>
   <div class="meta"><span id="updated"></span><button id="csv" title="Download the filtered matches">Export CSV</button></div>
 </header>
-<section id="tiles" class="tiles"></section>
 <section class="filters">
-  <select id="f-range"><option value="0">All time</option><option value="1">Today</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select>
-  <select id="f-mode"></select><select id="f-map"></select>
-  <select id="f-result"><option value="">Any result</option><option>win</option><option>loss</option><option>other</option></select>
+  <label>Time <select id="f-range"><option value="0">All time</option><option value="1">Today</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select></label>
+  <label>Mode <select id="f-mode"></select></label>
+  <label>Map <select id="f-map"></select></label>
+  <label>Result <select id="f-result"><option value="">Any result</option><option>win</option><option>loss</option><option>other</option></select></label>
 </section>
-<section class="card" id="trend"></section>
+<section id="figs" class="figs"></section>
+<section id="banner"></section>
+<section id="chart" class="card"></section>
 <section class="card table-wrap"><table id="t"><thead></thead><tbody></tbody></table><p id="empty" class="empty" hidden></p></section>
 <script src="data.js"></script>
 <script src="app.js"></script>
